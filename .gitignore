@@ -1,0 +1,9 @@
+.env
+reference/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.idea/
+spark-output/
+.claude/settings.local.json
