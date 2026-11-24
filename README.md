@@ -16,7 +16,58 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 _To be completed by the agents (diagram + description)._
 
 ## Deploy from scratch
-_To be completed in Task 6._
+_Current scope: Task 1 (`postgres` + `simulator`). Later tasks extend this section; the full version comes in Task 6._
+
+**Prerequisites**
+- Docker Engine with the Compose v2 plugin (`docker compose version`), `make` (optional), ~1 GB free RAM for Task 1
+  (the full stack later needs 6–8 GB).
+- Your user can run Docker: on Fedora either add it to the `docker` group
+  (`sudo usermod -aG docker $USER`, then log out and in) or prefix the commands with `sudo`.
+- Fedora / SELinux: the bind mount `./data` is labelled with `:Z` in `docker-compose.yml`, so no manual
+  `chcon` is needed.
+- Free host port `5432` on `127.0.0.1` (or set `POSTGRES_HOST_PORT` in `.env`).
+
+**Steps**
+```bash
+git clone <repo-url> mini-data-platform && cd mini-data-platform
+cp .env.example .env            # then edit .env and set your own POSTGRES_PASSWORD
+docker compose up -d --build    # or: make up
+docker compose ps               # postgres and simulator should become "(healthy)"
+```
+Compose refuses to start if `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing (`required variable ... is missing`).
+
+**Check that it works**
+```bash
+docker compose logs simulator | grep -i loaded     # loaded 60 / 40 / 120 rows into customers / products / orders
+make psql                                          # interactive psql inside the container
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SHOW wal_level"'   # logical
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT max(order_id) FROM orders"'  # grows over time
+```
+
+**Simulator settings** (in `.env` or per command; see `docs/specs/task-1.md` for all values):
+```bash
+SIM_MODE=demo docker compose up -d --force-recreate simulator     # faster events for a demo
+SIM_MAX_EVENTS=50 docker compose up -d --force-recreate simulator # stop after 50 events, stay idle
+RESET_DATA=true docker compose up -d --force-recreate simulator   # reload the seed once, then recreate without it
+```
+
+**Everyday commands**
+
+| What | Command |
+|---|---|
+| Start / rebuild | `make up` (`docker compose up -d --build`) |
+| Stop, keep data | `make down` (`docker compose down`) |
+| Stop and delete all data of this project | `make reset` (`docker compose down -v`) |
+| Clean-start test | `make clean-start` (`docker compose down -v && docker compose up -d --build`) |
+| Logs | `make logs` or `make logs SVC=simulator` |
+| Status / health | `make ps` |
+
+**Common problems**
+- `port is already allocated` → another Postgres uses 5432: set `POSTGRES_HOST_PORT=55432` in `.env`.
+- `permission denied while trying to connect to the Docker daemon socket` → see the `docker` group note above.
+- `Permission denied` reading `/data/*.csv` on Fedora → the `:Z` label is missing from a modified compose file.
+- Simulator restarting → `docker compose logs simulator`; exit code 2 = invalid config / CSV contract, 1 = DB unreachable.
+- Data volume is `pg_data` (named volume `mini-data-platform_pg_data`); it survives `down` and is removed only by `down -v`.
 
 ## Reading data from MinIO
 _To be completed in Task 5._
