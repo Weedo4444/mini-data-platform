@@ -1,0 +1,41 @@
+product_id,sku,product_name,category,unit_price,weight_kg,stock_qty,is_available,created_ts
+1,SKU-1001,Wireless Mouse,Electronics,24.99,0.095,150,true,2024-01-15 09:00:00
+2,SKU-1002,Mechanical Keyboard,Electronics,89.90,0.950,60,true,2024-01-15 09:05:00
+3,SKU-1003,USB-C Hub 7-in-1,Electronics,39.50,0.120,85,true,2024-01-15 09:10:00
+4,SKU-1004,27-inch Monitor,Electronics,229.00,5.400,20,true,2024-02-01 10:30:00
+5,SKU-1005,Noise Cancelling Headphones,Electronics,179.99,0.310,35,true,2024-02-01 10:35:00
+6,SKU-1006,Webcam Full HD,Electronics,49.99,0.160,0,false,2024-02-01 10:40:00
+7,SKU-1007,Portable SSD 1TB,Electronics,99.00,0.058,70,true,2024-03-12 08:15:00
+8,SKU-1008,Smart Watch,Electronics,149.00,0.045,40,true,2024-03-12 08:20:00
+9,SKU-2001,Paperback Notebook A5,Stationery,4.50,0.200,500,true,2024-01-20 12:00:00
+10,SKU-2002,Gel Pen Set 10 pcs,Stationery,7.99,0.110,320,true,2024-01-20 12:05:00
+11,SKU-2003,Desk Organizer,Stationery,18.75,0.640,90,true,2024-01-20 12:10:00
+12,SKU-2004,Fountain Pen,Stationery,32.00,0.030,45,true,2024-04-02 14:45:00
+13,SKU-2005,Sticky Notes Pack,Stationery,3.20,0.090,0,false,2024-04-02 14:50:00
+14,SKU-3001,Espresso Cups Set,Home,27.50,0.850,55,true,2024-02-18 11:20:00
+15,SKU-3002,French Press 1L,Home,34.90,0.720,38,true,2024-02-18 11:25:00
+16,SKU-3003,LED Desk Lamp,Home,45.00,1.100,64,true,2024-02-18 11:30:00
+17,SKU-3004,Throw Blanket,Home,39.99,1.300,28,true,2024-05-06 09:40:00
+18,SKU-3005,Scented Candle,Home,12.49,0.400,210,true,2024-05-06 09:45:00
+19,SKU-3006,Cast Iron Skillet,Home,54.00,2.600,18,true,2024-05-06 09:50:00
+20,SKU-3007,Glass Water Bottle,Home,15.99,0.380,140,true,2024-06-11 13:00:00
+21,SKU-4001,Yoga Mat,Sports,29.99,1.200,75,true,2024-03-04 10:00:00
+22,SKU-4002,Adjustable Dumbbells,Sports,119.00,12.500,12,true,2024-03-04 10:05:00
+23,SKU-4003,Running Socks 3-pack,Sports,14.90,0.150,260,true,2024-03-04 10:10:00
+24,SKU-4004,Resistance Bands,Sports,19.50,0.300,95,true,2024-06-20 15:30:00
+25,SKU-4005,Cycling Helmet,Sports,69.00,0.290,0,false,2024-06-20 15:35:00
+26,SKU-4006,Water Resistant Backpack,Sports,59.90,0.880,47,true,2024-07-08 08:50:00
+27,SKU-5001,Graphic Novel Vol 1,Books,16.99,0.450,80,true,2024-02-26 16:10:00
+28,SKU-5002,Data Engineering Handbook,Books,44.90,0.980,33,true,2024-02-26 16:15:00
+29,SKU-5003,Mediterranean Cookbook,Books,26.00,1.050,41,true,2024-04-15 13:25:00
+30,SKU-5004,Travel Guide Europe,Books,21.50,0.520,58,true,2024-04-15 13:30:00
+31,SKU-5005,Children Picture Book,Books,11.99,0.380,120,true,2024-08-19 10:55:00
+32,SKU-6001,Organic Coffee Beans 1kg,Grocery,24.00,1.000,160,true,2024-03-21 07:45:00
+33,SKU-6002,Green Tea 100 bags,Grocery,8.49,0.210,230,true,2024-03-21 07:50:00
+34,SKU-6003,Dark Chocolate Bar,Grocery,2.99,0.100,400,true,2024-03-21 07:55:00
+35,SKU-6004,Extra Virgin Olive Oil 750ml,Grocery,13.75,0.900,88,true,2024-07-30 12:15:00
+36,SKU-6005,Honey Jar 500g,Grocery,9.60,0.620,0,false,2024-07-30 12:20:00
+37,SKU-7001,Strategy Board Game,Toys,42.00,1.400,26,true,2024-05-27 17:05:00
+38,SKU-7002,Jigsaw Puzzle 1000 pcs,Toys,17.80,0.750,64,true,2024-05-27 17:10:00
+39,SKU-7003,Building Blocks Set,Toys,64.99,1.900,30,true,2024-09-09 09:35:00
+40,SKU-7004,Plush Bear,Toys,19.99,0.350,110,true,2024-09-09 09:40:00
