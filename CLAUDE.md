@@ -33,6 +33,8 @@ Rules (from lecture 2):
 - Small changes on a branch `task-N-<slug>`, one PR per task, nobody merges unreviewed code.
 - Automation checks the rules, people (and the reviewer agent) check the logic.
 - Every agent appends one entry to `docs/agent-log.md` (what it did, what went wrong, fix).
+- Trivial fixes (typos, one-liners, renames) are done by the orchestrator directly, without
+  delegating to role agents; still log them in docs/agent-log.md.
 
 Use `/task N` to run the whole flow for task N; `/review` for a standalone review.
 
