@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import random
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from typing import Sequence, TypeVar
+
+T = TypeVar("T")
 
 CENT = Decimal("0.01")
 MIN_PRICE = CENT
@@ -19,14 +22,22 @@ TRANSITIONS: dict[str, tuple[tuple[str, int], ...]] = {
     "SHIPPED": (("DELIVERED", 100),),
 }
 
-# Event weights per tick (decision D4).
+# Event weights per tick (decision D7, replaces D4's 35/46/8/8/3). Why: an order needs on average
+# 1 + 0.85 x (1 + 0.92) ~ 2.63 status advances to reach a final state, so new orders x 2.63 must stay below the
+# advance capacity: 20 x 2.63 ~ 53 < 65 (+ purge fallbacks). With 35/46 the open pool grew by ~10 orders/min.
 EVENT_WEIGHTS: tuple[tuple[str, int], ...] = (
-    ("new_order", 35),
-    ("advance_status", 46),
-    ("customer_change", 8),
-    ("product_change", 8),
+    ("new_order", 20),
+    ("advance_status", 65),
+    ("customer_change", 6),
+    ("product_change", 6),
     ("purge", 3),
 )
+
+# Status change picks uniformly among the K oldest open orders (by order_ts, order_id), decision D7.
+# Why K > 1: with K = 1 the lifecycle would be strictly FIFO and every order would walk NEW -> PAID -> SHIPPED in
+# consecutive ticks; a small K keeps some interleaving in the CDC stream while still draining the oldest orders first,
+# so the open pool stays bounded instead of aging forever.
+OLDEST_OPEN_POOL = 5
 
 PAYMENT_METHODS = ("card", "blik", "paypal", "bank_transfer")
 GIFT_PROBABILITY = 0.10
@@ -49,6 +60,15 @@ def next_status(current: str, rng: random.Random) -> str:
     targets = [to for to, _ in options]
     weights = [w for _, w in options]
     return rng.choices(targets, weights=weights, k=1)[0]
+
+
+def choose_oldest_open(candidates: Sequence[T], rng: random.Random) -> T | None:
+    """Pick one of the K oldest open orders. `candidates` must already be sorted oldest first (SQL does that) and
+    hold at most OLDEST_OPEN_POOL rows; the choice uses the seeded RNG so SIM_SEED keeps the sequence reproducible."""
+    if not candidates:
+        return None
+    pool = candidates[:OLDEST_OPEN_POOL]
+    return pool[rng.randrange(len(pool))]
 
 
 def pick_event(rng: random.Random) -> str:

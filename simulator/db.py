@@ -179,6 +179,21 @@ def reset_identity(conn: psycopg.Connection, spec: TableSpec) -> None:
     log.info("identity %s set to %d (max %s=%d)", seq, target, spec.pk, max_id)
 
 
+def ensure_replica_identity_full(conn: psycopg.Connection, table: str) -> None:
+    """Self-healing for tables created by older builds or by hand (A2), but only when needed: ALTER TABLE takes an
+    ACCESS EXCLUSIVE lock, which from Task 2 on would block Debezium's reads on every simulator restart (review nit 4)."""
+    row = conn.execute(
+        "SELECT c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = %s AND c.relname = %s",
+        (SCHEMA, table),
+    ).fetchone()
+    if row is not None and row[0] == "f":
+        log.info("replica identity already FULL for %s.%s", SCHEMA, table)
+        return
+    conn.execute(sql.SQL("ALTER TABLE {} REPLICA IDENTITY FULL").format(_qualified(table)))
+    log.info("set replica identity FULL for %s.%s (was %s)", SCHEMA, table, row[0] if row else "unknown")
+
+
 def ensure_table(conn: psycopg.Connection, spec: TableSpec) -> None:
     """Idempotent create + seed for one table, all in one transaction (ADR 3.3 steps 2-3)."""
     with conn.transaction():
@@ -197,8 +212,7 @@ def ensure_table(conn: psycopg.Connection, spec: TableSpec) -> None:
             _load_rows(conn, spec)
         else:
             log.info("seed skipped for %s: table not empty", spec.name)
-        # Every start: self-healing for tables created by older builds or by hand (A2).
-        conn.execute(sql.SQL("ALTER TABLE {} REPLICA IDENTITY FULL").format(_qualified(spec.name)))
+        ensure_replica_identity_full(conn, spec.name)
         if spec.pk_is_identity:
             reset_identity(conn, spec)
 

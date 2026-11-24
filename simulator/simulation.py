@@ -122,13 +122,13 @@ class Simulator:
     def advance_status(self) -> bool:
         open_statuses = list(rules.OPEN_STATUSES)
         with self.conn.transaction():
-            offset = self._pick_offset("SELECT count(*) FROM orders WHERE status = ANY(%s)", (open_statuses,))
-            if offset is None:
-                return False
-            row = self.conn.execute(
-                "SELECT order_id, status FROM orders WHERE status = ANY(%s) ORDER BY order_id OFFSET %s LIMIT 1",
-                (open_statuses, offset),
-            ).fetchone()
+            # Oldest first (D7): the K oldest open orders by order_ts (order_id breaks ties, so the candidate list is
+            # deterministic), then a seeded-RNG pick among them. Keeps the open pool bounded instead of growing.
+            candidates = self.conn.execute(
+                "SELECT order_id, status FROM orders WHERE status = ANY(%s) ORDER BY order_ts, order_id LIMIT %s",
+                (open_statuses, rules.OLDEST_OPEN_POOL),
+            ).fetchall()
+            row = rules.choose_oldest_open(candidates, self.rng)
             if row is None:
                 return False
             order_id, old = row

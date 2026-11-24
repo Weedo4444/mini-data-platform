@@ -37,7 +37,49 @@ class StatusTransitionTest(unittest.TestCase):
         self.assertEqual(sum(w for _, w in rules.EVENT_WEIGHTS), 100)
         rng = random.Random(3)
         counts = Counter(rules.pick_event(rng) for _ in range(20000))
-        self.assertAlmostEqual(counts["advance_status"] / 20000, 0.46, delta=0.015)
+        self.assertAlmostEqual(counts["advance_status"] / 20000, 0.65, delta=0.015)
+
+    def test_event_weights_d7(self) -> None:
+        self.assertEqual(
+            dict(rules.EVENT_WEIGHTS),
+            {"new_order": 20, "advance_status": 65, "customer_change": 6, "product_change": 6, "purge": 3},
+        )
+
+    def test_advance_capacity_exceeds_demand(self) -> None:
+        # Open pool must not grow: expected advances per new order x new-order weight < advance weight.
+        p_new_cancel = dict(rules.TRANSITIONS["NEW"])["CANCELLED"] / 100
+        p_paid_cancel = dict(rules.TRANSITIONS["PAID"])["CANCELLED"] / 100
+        advances_per_order = 1 + (1 - p_new_cancel) * (1 + (1 - p_paid_cancel))
+        weights = dict(rules.EVENT_WEIGHTS)
+        self.assertLess(weights["new_order"] * advances_per_order, weights["advance_status"])
+
+
+class OldestOpenTest(unittest.TestCase):
+    def test_empty(self) -> None:
+        self.assertIsNone(rules.choose_oldest_open([], random.Random(0)))
+
+    def test_only_within_k_oldest(self) -> None:
+        rng = random.Random(5)
+        candidates = list(range(20))  # already sorted oldest first
+        picks = Counter(rules.choose_oldest_open(candidates, rng) for _ in range(5000))
+        self.assertEqual(set(picks), set(range(rules.OLDEST_OPEN_POOL)))
+
+    def test_fewer_than_k(self) -> None:
+        rng = random.Random(5)
+        picks = {rules.choose_oldest_open(["a", "b"], rng) for _ in range(200)}
+        self.assertEqual(picks, {"a", "b"})
+
+    def test_deterministic_under_seed(self) -> None:
+        candidates = [(1001, "NEW"), (1002, "PAID"), (1003, "SHIPPED"), (1004, "NEW"), (1005, "PAID")]
+        a = [rules.choose_oldest_open(candidates, random.Random(42)) for _ in range(3)]
+        rng1, rng2 = random.Random(42), random.Random(42)
+        seq1 = [rules.choose_oldest_open(candidates, rng1) for _ in range(50)]
+        seq2 = [rules.choose_oldest_open(candidates, rng2) for _ in range(50)]
+        self.assertEqual(seq1, seq2)
+        self.assertEqual(len(set(a)), 1)
+
+    def test_pool_is_small(self) -> None:
+        self.assertTrue(1 < rules.OLDEST_OPEN_POOL <= 10)
 
 
 class MoneyTest(unittest.TestCase):
