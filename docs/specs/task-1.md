@@ -132,10 +132,10 @@ One **tick** every `SIM_INTERVAL_SEC` seconds. Each tick picks **one** event by 
 
 | Event | Weight | SQL | Rule |
 |---|---|---|---|
-| New order | 35 % | INSERT `orders` | random **active** customer and **available** product; `quantity` 1–3; `unit_price` = current `products.unit_price`; `total_amount = quantity × unit_price`; `status = NEW`; `order_ts = updated_ts = now()`; `order_id` = next value of the `order_id` identity (always greater than any id issued before, also after a purge) |
-| Advance order status | 46 % | UPDATE `orders` | random order in NEW / PAID / SHIPPED; transition by the lifecycle table, **including → CANCELLED**. If no order is open, do a new order instead |
-| Customer change | 8 % | UPDATE `customers` | change `city` or toggle `is_active` of a random customer |
-| Product change | 8 % | UPDATE `products` | random product, 50/50 one of: (a) **price**: new `unit_price` = old × (1 ± up to 10 %), rounded to 2 dp, **clamped to [0.5 ×, 2 ×] the seed price and ≥ 0.01**; (b) **stock**: new `stock_qty` = 0 with 20 % probability, otherwise a uniform random integer 1–500, and `is_available = (stock_qty > 0)` in the same UPDATE (the 20 % zero share makes `is_available` toggle both ways). Stock is **not decremented by orders** (simplification) |
+| New order | 20 % | INSERT `orders` | random **active** customer and **available** product; `quantity` 1–3; `unit_price` = current `products.unit_price`; `total_amount = quantity × unit_price`; `status = NEW`; `order_ts = updated_ts = now()`; `order_id` = next value of the `order_id` identity (always greater than any id issued before, also after a purge) |
+| Advance order status | 65 % | UPDATE `orders` | pick an open order **oldest-first** (rule below); transition by the lifecycle table, **including → CANCELLED**. If no order is open, do a new order instead |
+| Customer change | 6 % | UPDATE `customers` | change `city` or toggle `is_active` of a random customer |
+| Product change | 6 % | UPDATE `products` | random product, 50/50 one of: (a) **price**: new `unit_price` = old × (1 ± up to 10 %), rounded to 2 dp, **clamped to [0.5 ×, 2 ×] the seed price and ≥ 0.01**; (b) **stock**: new `stock_qty` = 0 with 20 % probability, otherwise a uniform random integer 1–500, and `is_available = (stock_qty > 0)` in the same UPDATE (the 20 % zero share makes `is_available` toggle both ways). Stock is **not decremented by orders** (simplification) |
 | Purge old cancelled order | 3 % | DELETE `orders` | delete **one** order with `status = 'CANCELLED' AND updated_ts < now() - SIM_PURGE_AFTER_SEC seconds` (the oldest one first). If none is eligible, do a status advance instead (so every tick is still a DML). Never delete customers or products, so no FK breaks |
 
 Why this purge rule: it is time-based, so it does not depend on the tick rate. The default of 300 s means a fresh
@@ -143,10 +143,46 @@ cancellation always stays visible as `op=u` in CDC for at least 5 minutes before
 cancellations (October/November 2025) are eligible immediately, so a DELETE appears within the first minutes of every
 fresh start.
 
-Expected rate in `normal` mode (1 tick/s): about 60 DML per minute, roughly 21 INSERT, 37 UPDATE and up to 2 DELETE
-(fewer DELETEs once old cancellations are used up). Steady state: about 2–3 orders are cancelled per minute, so there is
-always a pool to purge. Each event runs in its own transaction and is committed at once, so each one is a separate CDC
-event.
+**Oldest-first rule for "Advance order status" (decision D7).** Each status tick runs
+`SELECT order_id FROM orders WHERE status IN ('NEW','PAID','SHIPPED') ORDER BY order_ts, order_id LIMIT 5`
+and picks **one of these (at most) 5 rows uniformly at random** with the simulator's RNG (seeded by `SIM_SEED` when
+set). The window size K = 5 is a constant in code, not an env variable. Why K = 5 and not strict FIFO (K = 1): with
+strict FIFO one order would run NEW → PAID → SHIPPED → DELIVERED in consecutive status ticks. A small window
+interleaves a few orders and keeps the CDC stream realistic, while the backlog still cannot age: the oldest open
+order is always among the candidates. `ORDER BY order_ts, order_id` gives a total order, so for the same DB state and
+the same seed the choice is reproducible.
+
+**Steady-state arithmetic (why the weights keep up).** Average status changes an order needs before it is final, from
+the lifecycle probabilities:
+- NEW → CANCELLED: 0.15 × 1 = 0.150
+- NEW → PAID → CANCELLED: 0.85 × 0.08 × 2 = 0.136
+- NEW → PAID → SHIPPED → DELIVERED: 0.85 × 0.92 × 3 = 2.346
+- **Total ≈ 2.63 status changes per order.**
+
+| | `normal` (1 tick/s, 60 ticks/min) | `demo` (0.2 s, 300 ticks/min) |
+|---|---|---|
+| New orders (20 %) | 12 /min | 60 /min |
+| Status changes needed (× 2.63) | 31.6 /min | 158 /min |
+| Status changes available (65 %) | 39 /min | 195 /min |
+| Spare capacity | +7.4 /min (about 23 %) | +37 /min (about 23 %) |
+| Customer + product changes (6 % + 6 %) | 7.2 /min | 36 /min |
+| Purge attempts (3 %) | 1.8 /min | 9 /min |
+| Cancellations produced (0.218 per order) | about 2.6 /min | about 13 /min |
+
+Capacity is greater than demand, so there is **no residual drift**: the open backlog (NEW + PAID + SHIPPED) drains to a
+small level and then fluctuates around it. When it is empty, a status tick falls back to a new order. That pushes the
+real mix slightly above the nominal 20 %: in the worst case about 14 new orders and 37 status changes per minute in
+normal mode, and about 70 and 185 in demo. The 24 open seed orders (10 SHIPPED, 7 PAID, 7 NEW) need about
+10 × 1 + 7 × 1.92 + 7 × 2.63 ≈ 42 status changes. The backlog only shrinks at the spare rate, so it is cleared after
+about 42 / 7.4 ≈ 6 min in normal mode and about 42 / 37 ≈ 1–2 min in demo. Cancellations (about 2.6/min) outnumber purge attempts (1.8/min), so after the first
+`SIM_PURGE_AFTER_SEC` there is always an eligible order to purge. CANCELLED rows still build up slowly, by about
+0.8/min in normal mode.
+For comparison, the previous weights (35 % new, 46 % status) needed 55 status changes/min but had only 28, so about
+10 open orders/min would have piled up without limit. That is the reason for D7.
+
+Expected DML in `normal` mode: about 60 per minute, roughly 12–14 INSERT, 44–46 UPDATE (status, customer and product
+changes) and about 1.8 DELETE. In `demo` mode: about 300 per minute, roughly 60–70 INSERT, about 220–230 UPDATE and
+about 9 DELETE. Each event runs in its own transaction and is committed at once, so each one is a separate CDC event.
 
 ### Run modes and limits (decision D5)
 | `SIM_MODE` | Default interval | Default purge age | Use |
@@ -675,7 +711,7 @@ Service names assumed: `postgres`, `simulator` (final names come from devops-eng
 | AC11 | No illegal states / broken rules | `PSQL "SELECT count(*) FROM orders WHERE status NOT IN ('NEW','PAID','SHIPPED','DELIVERED','CANCELLED') OR total_amount <> quantity*unit_price OR updated_ts < order_ts OR customer_id NOT IN (SELECT customer_id FROM customers) OR product_id NOT IN (SELECT product_id FROM products)"` | `0` |
 | AC12 | Only **old** CANCELLED orders are deleted (purge rule) | `docker compose logs simulator \| grep PURGE` | every line looks like `PURGE order <id> (CANCELLED, cancelled <age>s ago)` with `<age> ≥ SIM_PURGE_AFTER_SEC` (300 by default); there are no other DELETE lines |
 | AC13 | Cancellation is an UPDATE, not a DELETE | `docker compose logs simulator \| grep -E '→ CANCELLED' \| head -3`, then for one of those ids `PSQL "SELECT status FROM orders WHERE order_id=<id>"` within 5 min | log lines `UPDATE order <id> NEW → CANCELLED` (or `PAID → CANCELLED`); query returns `CANCELLED` (the row still exists) |
-| AC14 | Idempotent restart: no duplicate seed load, no crash | `docker compose restart simulator`, then AC7 + `docker compose logs simulator --tail 20` | still `60\|40`; log has `seed skipped for <table>: table not empty` for all 3 tables; the first new `order_id` after the restart is greater than `max(order_id)` before the restart (check: `PSQL "SELECT max(order_id) FROM orders"` before the restart, then `docker compose logs simulator --since 1m \| grep -m1 'INSERT order'`) |
+| AC14 | Idempotent restart: no duplicate seed load, no crash, ids keep increasing | Restart as stop + start, so nothing is written between the snapshot and the restart: `docker compose stop simulator`; `OLD_MAX=$(PSQL "SELECT max(order_id) FROM orders")`; `T=$(date -u +%Y-%m-%dT%H:%M:%SZ)`; `docker compose start simulator`; `sleep 30`; then AC7 + `docker compose logs simulator --since "$T" \| grep -E 'seed skipped\|INSERT order' \| head -4` | still `60\|40`; the first 3 lines are `seed skipped for <table>: table not empty` (one per table); the first `INSERT order <id>` line has `<id> > $OLD_MAX`. Lines from before the restart cannot match, because `--since "$T"` starts after the old process stopped (D8) |
 | AC15 | `RESET_DATA=true` reloads the seed | `PSQL "UPDATE customers SET city='RESET-CHECK' WHERE customer_id=1"`; `RESET_DATA=true docker compose up -d --force-recreate simulator`; then `docker compose logs simulator \| grep -E 'dropped\|loaded'` and `PSQL "SELECT count(*) FROM customers WHERE city='RESET-CHECK'"`; afterwards recreate without the variable | log has `RESET_DATA=true: dropped 3 tables` and the 3 `loaded …` lines; query returns `0` |
 | AC16 | `SIM_MAX_EVENTS` limits the run and does not cause a restart loop | `SIM_MAX_EVENTS=50 docker compose up -d --force-recreate simulator`; wait 90 s; `docker compose logs simulator \| grep 'reached SIM_MAX_EVENTS'`; `docker compose ps simulator`; `PSQL "SELECT sum(n_tup_ins+n_tup_upd+n_tup_del) FROM pg_stat_user_tables"` twice, 30 s apart | one line `reached SIM_MAX_EVENTS=50, simulation stopped`; container `running` (restart count unchanged); the two sums are equal |
 | AC17 | Demo mode is faster | `SIM_MODE=demo docker compose up -d --force-recreate simulator`; wait 70 s; `docker compose logs simulator \| grep config:` and `docker compose logs --since 60s simulator \| grep -cE 'INSERT\|UPDATE\|PURGE'` | config line shows `mode=demo interval=0.2s purge_after=60s`; count ≥ 200 (nominal about 300; normal mode gives about 60) |
@@ -683,6 +719,7 @@ Service names assumed: `postgres`, `simulator` (final names come from devops-eng
 | AC19 | Clean start works | `docker compose down -v && docker compose up -d --build`, then AC1–AC10 | all pass with no manual steps |
 | AC20 | Config only via env, no secrets in code; all variables in the env table are read | `grep -rn "change-me\|password=" simulator/`; `grep -c "SIM_MODE\|SIM_INTERVAL_SEC\|SIM_MAX_EVENTS\|SIM_PURGE_AFTER_SEC\|RESET_DATA" simulator/*.py` | no hard-coded credentials; all 5 simulator variables present |
 | AC21 | Status transitions follow the lifecycle | `docker compose logs simulator \| grep -oE '[A-Z]+ → [A-Z]+' \| sort \| uniq -c` | only `NEW → PAID`, `NEW → CANCELLED`, `PAID → SHIPPED`, `PAID → CANCELLED`, `SHIPPED → DELIVERED` |
+| AC22 | Open orders do not grow without bound; the oldest are served first (D7) | `SIM_MODE=demo docker compose up -d --force-recreate simulator`; wait 10 min; `PSQL "SELECT count(*), coalesce(extract(epoch FROM now() - min(order_ts))::int, 0) FROM orders WHERE status IN ('NEW','PAID','SHIPPED')"`; afterwards recreate without `SIM_MODE` | open count `< 60` (expected: a handful; with the old 35/46 weights it would be about 500 after 10 min of demo); oldest open order age `< 300` s (all 24 seed open orders from 2025 have been advanced) |
 
 Note for devops-engineer: AC15–AC18 assume that compose passes the simulator variables with interpolation from the
 shell or `.env`, e.g. `SIM_MODE: ${SIM_MODE:-normal}`, `RESET_DATA: ${RESET_DATA:-false}`.
@@ -707,7 +744,7 @@ shell or `.env`, e.g. `SIM_MODE: ${SIM_MODE:-normal}`, `RESET_DATA: ${RESET_DATA
 - [x] Block 2 Data needed and availability – sources, have / to build / missing, lifecycle and rates
 - [x] Block 3 Quality and sensitivity – known issues, PII + masking option, retention, access
 - [x] Block 4 Model suggestion – entities, keys, grain, history
-- [x] Block 5 Acceptance and operations – 21 testable criteria with commands, refresh/latency
+- [x] Block 5 Acceptance and operations – 22 testable criteria with commands, refresh/latency
 - [x] Source data exists in `data/` (3 CSVs, FKs checked: all `orders.customer_id` ∈ 1–60, all `orders.product_id` ∈ 1–40)
 - [x] Nothing contradicts `docs/TASKS.md` or `CLAUDE.md`
 - [x] Open questions answered by Head of Data (see "Decisions (Head of Data)", 2026-11-24)
@@ -723,9 +760,11 @@ shell or `.env`, e.g. `SIM_MODE: ${SIM_MODE:-normal}`, `RESET_DATA: ${RESET_DATA
 | D1 | Business domain and simplifications | **Approved as proposed:** online shop, one product per order (no `order_items`), single currency EUR | Block 2 "Simplifications" |
 | D2 | `TIMESTAMP` vs `TIMESTAMPTZ` | **Approved as proposed:** `TIMESTAMPTZ`; CSV values without a zone are read as UTC | Block 2 CSV contract, block 3 type table, AC5 |
 | D3 | Restart behaviour | **Approved with an addition:** skip the seed load for any table that already has rows. **New:** `RESET_DATA` (default `false`); `true` drops the 3 tables and reloads the seed CSVs | Block 2 "Startup behaviour", env table, AC14, AC15 |
-| D4 | Hard DELETE of cancelled orders | **Changed:** cancellation is a normal UPDATE `status='CANCELLED'` and stays in history. Separately and rarely, a **purge** event hard-deletes one cancelled order older than `SIM_PURGE_AFTER_SEC` (default 300 s; 60 s in demo). Weights changed: status advance 46 %, product change 8 %, purge 3 % (was delete 5 %) | Block 2 lifecycle, simulation table, AC12, AC13 |
+| D4 | Hard DELETE of cancelled orders | **Changed:** cancellation is a normal UPDATE `status='CANCELLED'` and stays in history. Separately and rarely, a **purge** event hard-deletes one cancelled order older than `SIM_PURGE_AFTER_SEC` (default 300 s; 60 s in demo). Weights changed: status advance 46 %, product change 8 %, purge 3 % (was delete 5 %). *Weights superseded by D7.* | Block 2 lifecycle, simulation table, AC12, AC13 |
 | D5 | Simulation pace and limits | **Changed:** pace and limit set via env – `SIM_INTERVAL_SEC` (default 1), `SIM_MAX_EVENTS` (default 0 = no limit; on reaching it the simulator stays idle and does not exit), `SIM_MODE=normal\|demo` (demo: 0.2 s interval, 60 s purge age; explicit values override) | Block 2 "Run modes and limits", env table, AC16–AC18 |
 | D6 | Postgres schema | **Approved as proposed:** `public` | AC4–AC6 |
+| D7 (2026-11-24, after the Task 1 release) | Status changes could not keep up with new orders (35/46 weights: needed 55 status changes/min, had 28) | **Changed:** weights are now new order 20 %, status change 65 %, customer change 6 %, product change 6 %, purge 3 % (supersedes the weights in D4). Status change is **oldest-first**: pick uniformly (seeded RNG) among the 5 oldest open orders by `order_ts, order_id`. Capacity is 39 against a need of 31.6 status changes/min, so there is no drift | Block 2 simulation table, oldest-first rule, steady-state arithmetic; AC22 |
+| D8 (2026-11-24, after the Task 1 release) | AC14 picked up pre-restart inserts via `--since 1m` | **Changed:** AC14 captures a timestamp right before the restart and uses `docker compose logs --since "$T"`. The restart is done as stop + start, so the `max(order_id)` snapshot and `$T` are both taken while the simulator is stopped | AC14 |
 
 ## Open questions
 
