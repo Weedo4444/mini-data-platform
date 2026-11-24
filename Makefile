@@ -14,7 +14,12 @@ down: ## stop and remove containers (keeps named volumes = data)
 reset: ## stop and remove containers AND named volumes of this project (all DB data is lost)
 	$(COMPOSE) down -v
 
-clean-start: reset up ## the release test: wipe this project and start from scratch
+# Sequential recipe lines, not `clean-start: reset up` prerequisites: under `make -j` prerequisites
+# may run in parallel, and `up` racing `down -v` would leave a half-deleted stack.
+# Command-line overrides (e.g. COMPOSE=...) reach the sub-makes through MAKEFLAGS.
+clean-start: ## the release test: wipe this project and start from scratch
+	$(MAKE) --no-print-directory reset
+	$(MAKE) --no-print-directory up
 
 logs: ## follow logs, optionally of one service: make logs SVC=simulator
 	$(COMPOSE) logs -f $(SVC)

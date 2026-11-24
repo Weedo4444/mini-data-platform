@@ -5,7 +5,7 @@ Simulated business process → PostgreSQL → Debezium → Kafka (+ Schema Regis
 roles and handovers from the course – see [docs/team.md](docs/team.md) and [docs/agent-log.md](docs/agent-log.md).
 
 ## Status
-- [ ] Task 1 – Python simulator → PostgreSQL
+- [x] Task 1 – Python simulator → PostgreSQL
 - [ ] Task 2 – Debezium CDC
 - [ ] Task 3 – Kafka + Schema Registry + consumer
 - [ ] Task 4 – Spark Structured Streaming
@@ -48,8 +48,16 @@ docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB
 ```bash
 SIM_MODE=demo docker compose up -d --force-recreate simulator     # faster events for a demo
 SIM_MAX_EVENTS=50 docker compose up -d --force-recreate simulator # stop after 50 events, stay idle
-RESET_DATA=true docker compose up -d --force-recreate simulator   # reload the seed once, then recreate without it
+RESET_DATA=true docker compose up -d --force-recreate simulator   # reload the seed once ...
+docker compose up -d --force-recreate simulator                   # ... then IMMEDIATELY recreate without it
 ```
+> **Warning – `RESET_DATA=true` sticks to the container.** Compose bakes the value into the container when it is
+> created. Every automatic restart of that container (`restart: unless-stopped`, e.g. after a Postgres restart makes
+> the simulator exit 1, or a host reboot) drops the 3 tables and reloads the seed **again**, until the container is
+> recreated without the variable. So: set it for one run only (on the command line, never in `.env`), check the log
+> for `RESET_DATA=true: dropped 3 tables`, then run the second command above. Verify with
+> `docker compose exec simulator env | grep RESET_DATA` → `RESET_DATA=false`.
+> The same applies to any `SIM_*` override set on the command line: it stays until the next recreate.
 
 **Everyday commands**
 
@@ -67,6 +75,10 @@ RESET_DATA=true docker compose up -d --force-recreate simulator   # reload the s
 - `permission denied while trying to connect to the Docker daemon socket` → see the `docker` group note above.
 - `Permission denied` reading `/data/*.csv` on Fedora → the `:Z` label is missing from a modified compose file.
 - Simulator restarting → `docker compose logs simulator`; exit code 2 = invalid config / CSV contract, 1 = DB unreachable.
+  Exit 2 is not fixed by restarting: correct `.env` / the CSV, then `docker compose up -d --force-recreate simulator`.
+- Seed data reloaded unexpectedly / orders back to 120 → the container was created with `RESET_DATA=true`
+  (see the warning above); recreate it without the variable.
+- Full runbook and the last clean-start test result: [docs/handovers/task-1-release.md](docs/handovers/task-1-release.md).
 - Data volume is `pg_data` (named volume `mini-data-platform_pg_data`); it survives `down` and is removed only by `down -v`.
 
 ## Reading data from MinIO
