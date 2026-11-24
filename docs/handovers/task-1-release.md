@@ -3,9 +3,9 @@
 | | |
 |---|---|
 | Author | `devops-engineer`, 2026-11-24 |
-| Branch | `task-1-simulator-postgres` (build 8b3920a, review 44b8eb6 = APPROVE, 0 blocking / 9 nits) |
+| Branch | `task-1-simulator-postgres` (round 1: build 8b3920a, review 44b8eb6 = APPROVE, 0 blocking / 9 nits; round 2: fixes 8fca664, re-review a6d857e = APPROVE) |
 | Scope | `postgres` + `simulator` services from `docker-compose.yml` |
-| Verdict | **PASS** – the clean-start test passes with no manual steps; every AC that was run passed |
+| Verdict | **PASS** – the clean-start test passes with no manual steps; every AC that was run passed. **Round 2 (HEAD a6d857e): PASS** – see the last section |
 | Stack state at handover | **RUNNING** in normal mode (`mini-data-platform` project) so the owner can inspect it |
 
 ## Environment
@@ -229,3 +229,117 @@ All commands run from the repo root. They need the `docker` group or `sudo` (see
 - Fixed in this release (devops-owned nits): **nit 5** (README warning + `.env.example` comment for sticky
   `RESET_DATA`), **nit 8** (`clean-start` runs `reset` and `up` as sequential sub-makes).
 - The Makefile does not yet have `test` and `topics` targets; they come with the smoke test and Kafka (Tasks 2–3).
+
+---
+
+## Release round 2 (2026-11-24)
+Requested by the Head of Data after the post-review fixes: spec D7 (new event weights, oldest-first status change),
+D8 (new AC14 command), AC22; code 8fca664 (D7 + review nit 4: REPLICA IDENTITY FULL only when not already FULL);
+re-review round 2 APPROVE (a6d857e). Same host and tool versions as above; same rules (repo `.env` only loaded by
+compose, `PSQL` as defined above). **Verdict: PASS.** The stack is left **RUNNING in normal mode**.
+
+### R2.1 Clean start
+```
+$ docker compose down -v && docker compose up -d --build              # 15:23:38 UTC
+ Volume mini-data-platform_pg_data Removed ... Container mini-data-platform-simulator-1 Started
+$ docker compose ps                                                    # ~20 s later
+postgres    postgres:16.16-trixie          Up 16 seconds (healthy)
+simulator   mini-data-platform-simulator   Up 6 seconds (healthy)
+$ docker compose logs simulator | grep -iE 'config:|loaded|replica identity'
+config: mode=normal interval=1.0s purge_after=300s max_events=0 reset_data=false seed=None ...
+loaded 60 rows into customers
+set replica identity FULL for public.customers (was d)
+loaded 40 rows into products
+set replica identity FULL for public.products (was d)
+loaded 120 rows into orders
+set replica identity FULL for public.orders (was d)
+$ PSQL "SHOW wal_level" → logical ; max_replication_slots → 10 ; relreplident → f ×3
+$ PSQL "<customers, products, NULL cities, PK count>" → 60|40|3|3
+```
+
+### R2.2 Open-order backlog in normal mode (D7)
+`PSQL "SELECT now()::time(0), NEW, PAID, SHIPPED, NEW+PAID+SHIPPED, age of oldest open order (s), all orders FROM orders"`
+(the seed has 24 open orders, the oldest from 2025):
+```
+time      NEW PAID SHIPPED open oldest_open_s total
+15:24:04    -    -    -     17   32573274     -     ← 10 s after the seed load, seed backlog still present
+15:25:18    2    2    2      6         55   132     ← all 2025 seed orders already advanced
+15:26:18    2    3    0      5         15   144
+15:27:18    2    0    0      2          1   154
+15:28:18    2    2    1      5         35   167
+15:29:18    1    1    1      3         15   182
+15:30:18    0    2    0      2          5   191
+15:31:18    0    1    0      1          4   203
+15:32:18    1    1    0      2          3   216
+```
+The backlog of 24 is cleared in under 2 min (faster than the ~6 min estimate) and stays flat at 1–6 open orders for
+8 min while the table keeps growing (132 → 216). The oldest open order is always < 60 s old, so the oldest orders
+are served first. The round-1 accumulation (NEW 7 → 37 in 4 min) is gone.
+
+### R2.3 AC14 – new command from the spec (D8), run exactly as written
+```
+$ docker compose stop simulator
+$ OLD_MAX=$(PSQL "SELECT max(order_id) FROM orders")      → 1233
+$ T=$(date -u +%Y-%m-%dT%H:%M:%SZ)                         → 2026-11-24T15:32:27Z
+$ docker compose start simulator ; sleep 30
+$ PSQL "SELECT (SELECT count(*) FROM customers), (SELECT count(*) FROM products)"   → 60|40
+$ docker compose logs simulator --since "$T" | grep -E 'seed skipped|INSERT order' | head -4
+seed skipped for customers: table not empty
+seed skipped for products: table not empty
+seed skipped for orders: table not empty
+INSERT order 1234 customer=52 product=15 total=34.90       ← 1234 > OLD_MAX 1233
+$ docker compose logs simulator --since "$T" | grep 'replica identity'
+replica identity already FULL for public.customers
+replica identity already FULL for public.products
+replica identity already FULL for public.orders              ← nit 4 fixed: no DDL on restart
+```
+Before the restart the log shows `received SIGTERM, stopping after the current event` → `stopped`; restart count 0.
+
+### R2.4 Other ACs (at 15:33, ~9.5 min after the start)
+```
+$ PSQL "SELECT n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE relname='orders'"   → 242|351|18
+$ PSQL "<AC11 query>"                                                                              → 0
+$ docker compose logs simulator | grep -c PURGE   → 18 (8 old seed cancellations + 10 simulator cancellations)
+  e.g. PURGE order 1118 (CANCELLED, cancelled 304s ago) ; ages < 300 s: 0 ; no other DELETE lines
+$ docker compose logs simulator | grep -E '→ CANCELLED' | head -2
+UPDATE order 1118 NEW → CANCELLED
+UPDATE order 1119 NEW → CANCELLED
+$ PSQL "SELECT order_id, status FROM orders WHERE order_id=1238"   → 1238|CANCELLED
+$ docker compose logs simulator | grep -oE '[A-Z]+ → [A-Z]+' | sort | uniq -c
+     23 NEW → CANCELLED
+    106 NEW → PAID
+     10 PAID → CANCELLED
+    102 PAID → SHIPPED
+    112 SHIPPED → DELIVERED
+$ docker compose logs simulator | grep -ciE 'error|traceback|warning'   → 0
+$ python3 -m unittest discover -s simulator/tests -t .   → Ran 53 tests OK (host 3.15.2); same in the image (3.11.18): Ran 53 tests OK
+```
+
+### R2.5 Acceptance criteria (round 2)
+| AC | Result | Evidence |
+|---|---|---|
+| AC1 healthy, pinned | PASS | R2.1 |
+| AC2 wal_level / slots | PASS | R2.1 |
+| AC3 seed 60/40/120 | PASS | R2.1 |
+| AC5, AC6, AC8 | PASS | R2.1 (unchanged code paths; PK count 3, NULL cities 3) |
+| AC7 master counts | PASS | R2.1 / R2.3 `60|40` |
+| AC9 INSERT/UPDATE/DELETE | PASS | R2.4 242/351/18 |
+| AC10 liveness | PASS | R2.2 total orders 132 → 216 |
+| AC11 no illegal states | PASS | R2.4 `0` |
+| AC12 purge only old CANCELLED | PASS | R2.4 18 purges, none younger than 300 s |
+| AC13 cancel = UPDATE | PASS | R2.4 order 1238 still `CANCELLED` |
+| AC14 idempotent restart (D8 command) | PASS | R2.3 `seed skipped` ×3, first id 1234 > 1233 |
+| REPLICA IDENTITY (nit 4) | PASS | R2.1 `(was d)` ×3 on first start; R2.3 `already FULL` ×3 after restart |
+| AC15–AC18 | NOT RUN (release) | unchanged behaviour; earlier data-engineer / reviewer evidence |
+| AC19 clean start | PASS | R2.1 |
+| AC21 allowed transitions | PASS | R2.4 only the 5 allowed transitions |
+| AC22 open orders bounded, oldest first (demo, 10 min) | PASS (data-engineer evidence) | not re-run here: a parallel `-p` stack would relabel `./data` with its own private `:Z` SELinux label and could lock the running simulator out of the CSVs. Normal-mode evidence in R2.2 supports it (open ≤ 6, oldest open < 60 s) |
+| Unit tests | PASS | R2.4 53/53 host and image |
+
+### R2.6 Changes to "Known limitations"
+- **Open orders accumulate**: resolved by D7 (R2.2).
+- **Review nit 4** (REPLICA IDENTITY DDL on every start): fixed (R2.3).
+- **Spec AC14 command**: fixed by D8; the new command works as written (R2.3).
+- Still open: nit 7 (scripted smoke test, planned for Task 2) and the remaining data-engineer nits listed in the reviews.
+- Operational note: do not run a second copy of this compose file (`-p other`) on the same checkout while the main
+  stack runs on Fedora – both bind-mount `./data` with a private `:Z` label, and the last one to relabel wins.
