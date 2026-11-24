@@ -60,3 +60,27 @@ Each order needs on average 1 + 0.85 × (1 + 0.92) ≈ **2.63** status advances 
 - `docker compose --env-file <scratch> -p revtest config` renders. Without credentials it exits 1 (`:?`). It also showed `:ro,Z`, healthchecks, `unless-stopped`, one network, no `version:`, no `container_name`.
 - Smoke run as above. I also checked `relreplident = f` ×3, the `orders_customer_id_idx` / `orders_product_id_idx` indexes and `order_id` identity `BY DEFAULT`. SQL greps found no f-string/`%`-formatted SQL and no `float` money. The seed CSV totals and `is_available` rules hold (Python check).
 - Did not read the repo `.env`. All test resources were removed afterwards.
+
+## Re-review (round 2) – post-review changes, 2026-11-24
+Scope: `git diff 7fcf983..HEAD` (ade3219 spec D7/D8/AC22, 8fca664 simulator fixes). Requested by Head of Data.
+
+### Verdict: **APPROVE** (0 blocking, 3 nits)
+
+| Check | Result |
+|---|---|
+| D7 weights | `rules.py` `EVENT_WEIGHTS` = 20/65/6/6/3; sum 100; matches spec table and D7 |
+| Oldest-first rule | `simulation.py:127-131`: `WHERE status = ANY(%s) ORDER BY order_ts, order_id LIMIT %s` with K = `rules.OLDEST_OPEN_POOL = 5`; `choose_oldest_open` = uniform `rng.randrange` over the (≤5) rows. Same as spec, which writes `IN (...)` and selects only `order_id` (code also selects `status`, which the guard needs) |
+| Guard + one transaction per event | unchanged: SELECT and `UPDATE … WHERE order_id = %s AND status = %s` are in the same `conn.transaction()`; logging only after commit |
+| SQL safety | new queries are constant text with `%s` (including `LIMIT %s`); the ALTER is still `sql.SQL` + `sql.Identifier` via `_qualified` |
+| Nit 4 (relreplident) | **Resolved.** `db.py:182-194` reads `relreplident` via `pg_class` ⨝ `pg_namespace` (schema-qualified, no search_path dependence), skips only on `'f'`. Verified on a throwaway `postgres:16.16-trixie`: default → `d`, `NOTHING` → `n`, `USING INDEX` → `i` (all ≠ `'f'`, so ALTER runs); `ALTER … FULL` on the `USING INDEX` table gives `f` and clears `indisreplident`. The `"char"` value arrives as Python `'f'`; the engineer's restart log shows `replica identity already FULL` ×3 |
+| D8 / AC14 | stop → `OLD_MAX` + `T` → start → `logs --since "$T"` removes the pre-restart match; consistent with what I did in round 1 |
+| Spec arithmetic | Re-computed: 0.150 + 0.136 + 2.346 = 2.632 advances/order; normal 12 × 2.63 = 31.6 < 39; demo 158 < 195; cancellations 0.218/order → 2.6/min > 1.8 purge attempts; seed backlog 10 + 7×1.92 + 7×2.63 ≈ 42; old weights 55 needed vs ≈ 28 available. All plausible. AC22 thresholds (< 60 open, oldest < 300 s after 10 min of demo) are consistent; the engineer measured 2 open, oldest 2 s |
+| Tests | `python3 -m unittest discover -s simulator/tests -t .` → **53 OK** (was 46). New tests are meaningful (D7 weights, capacity > demand derived from `TRANSITIONS`, pick stays within K oldest, < K rows, seed determinism) |
+| Regressions | none found; `_pick_offset` still used by the other events; README/simulator README updated; nits 5 and 8 also verified resolved in 7fcf983 |
+
+### Nits (round 2)
+- R2-1 `simulation.py:127-131`: `ORDER BY order_ts … LIMIT 5` with a status filter and no index means a full scan + top-N sort of `orders` on 65 % of ticks. That is fine at Task 1 volumes. If long runs matter, a partial index on `(order_ts, order_id) WHERE status IN (open)` would need a modeler/ADR decision, because the DDL is generic. [data-modeler / data-architect]
+- R2-2 `docs/specs/task-1.md` oldest-first rule: the SQL there selects only `order_id`, but the implementation also needs `status`. It is cosmetic, but aligning it would make spec and code match. [analyst]
+- R2-3 `tests/test_rules.py` `test_deterministic_under_seed`: the `a` assertion is trivially true (a fresh RNG each time). The SQL path of `advance_status` is still untested by automation (round-1 nit 7 stays open). [data-engineer]
+
+Round-1 nit status: 4, 5, 8 resolved; 1, 2, 3, 6, 7, 9 open (optional, not re-raised). No point has been requested twice.
