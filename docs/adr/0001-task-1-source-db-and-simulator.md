@@ -32,8 +32,8 @@ or key problem in Kafka, Schema Registry and Delta later. Those are the expensiv
 
 Constraints:
 - `CLAUDE.md` baseline: `postgres:16`, Python 3.11, every tag pinned (no `:latest`), no bitnami, config only from env,
-  every service has a healthcheck, `restart: unless-stopped`, named volume for state, `:Z` on bind mounts (Fedora
-  SELinux), no `version:` key.
+  every service has a healthcheck, `restart: unless-stopped`, named volume for state, an SELinux label on bind mounts (Fedora;
+  `:z` shared / `:Z` private, see Amendment 2026-11-24), no `version:` key.
 - Laptop resources: the full stack later needs 6–8 GB. Postgres and the simulator must stay small (under 300 MB RAM
   together).
 - Course reference `reference/debezium-tutorial.md` runs Postgres with
@@ -96,7 +96,7 @@ Constraints:
 | Install | `pip install --no-cache-dir -r requirements.txt` in the Dockerfile, with `PIP_DISABLE_PIP_VERSION_CHECK=1` |
 | Process | `ENV PYTHONUNBUFFERED=1` (log lines reach `docker compose logs` at once, which AC3/AC12/AC17 rely on). Exec-form `CMD ["python", "-m", "simulator"]` (or `main.py`), so Python is PID 1 and receives SIGTERM. Runs as a non-root user (`useradd -u 10001 sim`) |
 | Configuration | **Only** `os.environ`, parsed and validated once at startup into a frozen dataclass. Defaults and validation exactly as in the spec env table. Fail fast with exit code 2 and a message naming the variable. `POSTGRES_USER` / `POSTGRES_PASSWORD` are required, with no defaults in code. The password is never logged (the `config:` line leaves it out) |
-| Data | bind mount `./data:/data:ro,Z` (read-only; `:Z` for Fedora SELinux; only this container mounts it) |
+| Data | bind mount `./data:/data:ro,z` (read-only; shared SELinux label `:z`, see Amendment 2026-11-24) |
 | Timezone | connection option `options="-c timezone=UTC"` in `psycopg.connect(...)` (M3). Python-side timestamps are always aware (`tzinfo=timezone.utc`) |
 
 ### 2. PostgreSQL service
@@ -252,7 +252,7 @@ All checked on 2026-11-24.
 
 **What builders must follow:**
 - `devops-engineer`: exact tags above; Postgres `command:`, healthcheck, volume, loopback port and `:?` secrets from
-  section 2; simulator `depends_on: service_healthy`, `restart: unless-stopped`, `./data:/data:ro,Z`, heartbeat
+  section 2; simulator `depends_on: service_healthy`, `restart: unless-stopped`, `./data:/data:ro,z`, heartbeat
   healthcheck (3.7), env passthrough with defaults (`SIM_MODE: ${SIM_MODE:-normal}`, etc.); no `version:` key, no
   `container_name`.
 - `data-engineer`: requirements pins from section 1; patterns 3.1–3.8 (one transaction per event, guarded UPDATE, SQL-side
@@ -273,3 +273,17 @@ release handover.
 | F2 (I2) | Block 2 "Startup behaviour" step 3 ("For each CSV") | "For each CSV, **in FK dependency order (parents first), derived from all headers before anything is created**" |
 | F3 (I4) | Simulation table row "Product change" | (a) new price = old × (1 ± up to 10 %), rounded to 2 dp, **clamped to [0.5 ×, 2 ×] the seed price and ≥ 0.01**; (b) new `stock_qty` = a bounded random value ≥ 0 (analyst picks the rule, e.g. 0–500 with a deliberate share of 0 so `is_available` toggles); (c) add "stock is not decremented by orders (simplification)" |
 | F4 (I5) | Block 4 "History needs" / "Gold direction" | Add: "gold `fact_orders` ignores purge deletes (`op=d`) so the cancellation rate is not understated – decided in the Task 4/5 ADR" |
+
+## Amendment 2026-11-24 – SELinux label of the `./data` bind mount
+
+- **Decision (Head of Data):** `./data` is mounted as `./data:/data:ro,z` (shared label) instead of `:ro,Z` (private).
+- **Reason:** `:Z` gives the files a private, per-container MCS label. A second container or a parallel compose project
+  that mounts `./data` relabels it and locks the first one out. The risk was first raised as a theoretical concern and
+  then demonstrated with Podman (rootless, SELinux enforcing): with `:Z` a second container gets "Permission denied",
+  while with `:z` both containers read the file (label `container_file_t:s0`). See `docs/handovers/task-1-release.md`
+  R2.7. Future services may also need the CSVs.
+- **Note on the current host:** Docker CE here runs without SELinux support (`docker info` SecurityOptions has no
+  `selinux` entry), so Docker ignores both `:z` and `:Z` today. Labels apply only if the daemon has
+  `"selinux-enabled": true`. That is the owner's choice and outside the project. `:z` is correct in both cases.
+- **Rule:** use `:z` for any bind mount that is shared, or may later be shared, across containers. Use `:Z` only for
+  a mount that is strictly private to one container.

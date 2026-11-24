@@ -79,8 +79,10 @@ services:
       SIM_PURGE_AFTER_SEC: ${SIM_PURGE_AFTER_SEC:-}
       SIM_SEED: ${SIM_SEED:-}
     volumes:
-      # Read-only seed CSVs; `Z` relabels for SELinux on Fedora (private label, only this container mounts it).
-      - ./data:/data:ro,Z
+      # Read-only seed CSVs. `z` (lowercase) = SHARED SELinux label for Fedora: any container may read it.
+      # Not `Z` (private label): with `Z` the last container that mounts ./data (e.g. a second `-p test` stack
+      # or a later service) relabels it with its own MCS categories and locks the others out.
+      - ./data:/data:ro,z
     healthcheck:
       # The simulator touches /tmp/heartbeat at least every 5 s (also while idle after SIM_MAX_EVENTS),
       # so a stale file means the main loop is stuck. Uses only the image's python, no extra tools.

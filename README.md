@@ -23,7 +23,9 @@ _Current scope: Task 1 (`postgres` + `simulator`). Later tasks extend this secti
   (the full stack later needs 6–8 GB).
 - Your user can run Docker: on Fedora either add it to the `docker` group
   (`sudo usermod -aG docker $USER`, then log out and in) or prefix the commands with `sudo`.
-- Fedora / SELinux: the bind mount `./data` is labelled with `:Z` in `docker-compose.yml`, so no manual
+- Fedora / SELinux: the bind mount `./data` uses the shared label `:z` in `docker-compose.yml` (Docker relabels
+  the directory as `container_file_t` without a per-container MCS category, so several containers and parallel
+  stacks can read it; the private `:Z` would let only the last container that mounted it read it), so no manual
   `chcon` is needed.
 - Free host port `5432` on `127.0.0.1` (or set `POSTGRES_HOST_PORT` in `.env`).
 
@@ -73,7 +75,12 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 **Common problems**
 - `port is already allocated` → another Postgres uses 5432: set `POSTGRES_HOST_PORT=55432` in `.env`.
 - `permission denied while trying to connect to the Docker daemon socket` → see the `docker` group note above.
-- `Permission denied` reading `/data/*.csv` on Fedora → the `:Z` label is missing from a modified compose file.
+- `Permission denied` reading `/data/*.csv` on Fedora → the `:z` label is missing from a modified compose file, or
+  someone mounted `./data` with the private `:Z` elsewhere (check `ls -Z data/`: expected `...:container_file_t:s0`
+  without `:cNNN,cNNN`); fix the mount and recreate the container. Note: Docker CE on Fedora runs **without**
+  SELinux support by default (`docker info` lists no `selinux` security option); then the label is not applied,
+  `ls -Z data/` keeps `user_home_t` and containers are not confined, so this error cannot occur. The `:z` matters
+  for engines with SELinux enabled (Podman, or Docker with `"selinux-enabled": true` in `/etc/docker/daemon.json`).
 - Simulator restarting → `docker compose logs simulator`; exit code 2 = invalid config / CSV contract, 1 = DB unreachable.
   Exit 2 is not fixed by restarting: correct `.env` / the CSV, then `docker compose up -d --force-recreate simulator`.
 - Seed data reloaded unexpectedly / orders back to 120 → the container was created with `RESET_DATA=true`

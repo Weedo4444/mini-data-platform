@@ -208,7 +208,7 @@ about 9 DELETE. Each event runs in its own transaction and is committed at once,
 | `POSTGRES_DB` | `shop` | Database name (from `.env`) |
 | `POSTGRES_USER` | – (required) | DB user (from `.env`) |
 | `POSTGRES_PASSWORD` | – (required) | DB password (from `.env`, never in code) |
-| `DATA_DIR` | `/data` | Folder with the 3 seed CSVs (bind mount `./data:/data:Z`, read-only) |
+| `DATA_DIR` | `/data` | Folder with the 3 seed CSVs (bind mount `./data:/data:ro,z` – read-only, shared SELinux label, D9) |
 | `RESET_DATA` | `false` | `true` = drop the 3 tables and reload the seed on start. Use once, then set back to `false`; otherwise every restart resets |
 | `SIM_MODE` | `normal` | `normal` or `demo` (see table above) |
 | `SIM_INTERVAL_SEC` | `1.0` (normal) / `0.2` (demo) | Seconds between ticks (float, > 0) |
@@ -765,6 +765,7 @@ shell or `.env`, e.g. `SIM_MODE: ${SIM_MODE:-normal}`, `RESET_DATA: ${RESET_DATA
 | D6 | Postgres schema | **Approved as proposed:** `public` | AC4–AC6 |
 | D7 (2026-11-24, after the Task 1 release) | Status changes could not keep up with new orders (35/46 weights: needed 55 status changes/min, had 28) | **Changed:** weights are now new order 20 %, status change 65 %, customer change 6 %, product change 6 %, purge 3 % (supersedes the weights in D4). Status change is **oldest-first**: pick uniformly (seeded RNG) among the 5 oldest open orders by `order_ts, order_id`. Capacity is 39 against a need of 31.6 status changes/min, so there is no drift | Block 2 simulation table, oldest-first rule, steady-state arithmetic; AC22 |
 | D8 (2026-11-24, after the Task 1 release) | AC14 picked up pre-restart inserts via `--since 1m` | **Changed:** AC14 captures a timestamp right before the restart and uses `docker compose logs --since "$T"`. The restart is done as stop + start, so the `max(order_id)` snapshot and `$T` are both taken while the simulator is stopped | AC14 |
+| D9 (2026-11-24) | SELinux label for the `./data` bind mount | **Changed:** the `./data` bind mount uses the shared SELinux label `:z` (`./data:/data:ro,z`), because several containers or stacks may read the CSVs; see the ADR 0001 amendment | Env table (`DATA_DIR`) |
 
 ## Open questions
 

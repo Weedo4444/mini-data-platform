@@ -11,7 +11,7 @@
 ## Environment
 | Item | Value |
 |---|---|
-| Host OS | Fedora Linux 45 (Workstation), kernel 7.3.4-300.fc45.x86_64, SELinux enforcing (Fedora default) |
+| Host OS | Fedora Linux 45 (Workstation), kernel 7.3.4-300.fc45.x86_64, SELinux enforcing (Fedora default). Docker CE daemon runs **without** SELinux support (`docker info` security options: seccomp, cgroupns; no `/etc/docker/daemon.json`), so bind-mount labels `:z`/`:Z` are not applied on this host – see R2.7 |
 | Docker Engine | 29.10.0 (user in the `docker` group, no `sudo` needed) |
 | Docker Compose | v5.8.0 |
 | RAM | 31 GB total, ~21 GB available during the test |
@@ -208,8 +208,13 @@ All commands run from the repo root. They need the `docker` group or `sudo` (see
   use the reset procedure above.
 - **Exit code 1**: Postgres not reachable for ~60 s. Check `docker compose ps postgres` and `docker compose logs postgres`;
   the simulator recovers by itself through the restart policy once Postgres is healthy.
-- **SELinux (Fedora)**: `Permission denied` on `/data/*.csv` means a bind mount lost its `:Z` label (e.g. in a
-  modified compose file). Keep `./data:/data:ro,Z`. Check denials with `sudo ausearch -m avc -ts recent`.
+- **SELinux (Fedora)**: `Permission denied` on `/data/*.csv` means a bind mount lost its `:z` label (e.g. in a
+  modified compose file) or something mounted `./data` with the private `:Z`. Keep `./data:/data:ro,z` (shared
+  label, Head of Data decision 2026-11-24; was `:Z` until then). `ls -Z data/` must show
+  `container_file_t:s0` without a `:cNNN,cNNN` category pair – but only when the engine has SELinux enabled
+  (Podman, or Docker with `"selinux-enabled": true`). With Docker CE defaults on Fedora (as on the release host) the
+  label is not applied, `ls -Z data/` shows `user_home_t` and this error cannot occur. Check denials with
+  `sudo ausearch -m avc -ts recent`.
 - **`port is already allocated`**: another service uses 5432 – set `POSTGRES_HOST_PORT=55432` in `.env`.
 - **`required variable POSTGRES_PASSWORD is missing`**: `.env` is missing – `cp .env.example .env` and set a password.
 - **`permission denied ... docker.sock`**: add the user to the `docker` group (`sudo usermod -aG docker $USER`, log out/in) or use `sudo`.
@@ -333,7 +338,7 @@ $ python3 -m unittest discover -s simulator/tests -t .   → Ran 53 tests OK (ho
 | AC15–AC18 | NOT RUN (release) | unchanged behaviour; earlier data-engineer / reviewer evidence |
 | AC19 clean start | PASS | R2.1 |
 | AC21 allowed transitions | PASS | R2.4 only the 5 allowed transitions |
-| AC22 open orders bounded, oldest first (demo, 10 min) | PASS (data-engineer evidence) | not re-run here: a parallel `-p` stack would relabel `./data` with its own private `:Z` SELinux label and could lock the running simulator out of the CSVs. Normal-mode evidence in R2.2 supports it (open ≤ 6, oldest open < 60 s) |
+| AC22 open orders bounded, oldest first (demo, 10 min) | PASS (data-engineer evidence) | not re-run here: at that time `./data` used the private `:Z` label, so a parallel `-p` stack would have relabelled it and could lock the running simulator out of the CSVs (resolved later by the switch to `:z`, see R2.7; R2.7 also shows that on this host Docker does not apply the labels at all, so the risk was theoretical here). Normal-mode evidence in R2.2 supports it (open ≤ 6, oldest open < 60 s) |
 | Unit tests | PASS | R2.4 53/53 host and image |
 
 ### R2.6 Changes to "Known limitations"
@@ -341,5 +346,46 @@ $ python3 -m unittest discover -s simulator/tests -t .   → Ran 53 tests OK (ho
 - **Review nit 4** (REPLICA IDENTITY DDL on every start): fixed (R2.3).
 - **Spec AC14 command**: fixed by D8; the new command works as written (R2.3).
 - Still open: nit 7 (scripted smoke test, planned for Task 2) and the remaining data-engineer nits listed in the reviews.
-- Operational note: do not run a second copy of this compose file (`-p other`) on the same checkout while the main
-  stack runs on Fedora – both bind-mount `./data` with a private `:Z` label, and the last one to relabel wins.
+- ~~Operational note: do not run a second copy of this compose file (`-p other`) on the same checkout while the main
+  stack runs on Fedora – both bind-mount `./data` with a private `:Z` label, and the last one to relabel wins.~~
+  **Resolved** by the switch to the shared label `:z` (R2.7): parallel stacks can now read `./data` at the same time.
+
+### R2.7 Shared SELinux label `:z` for `./data` (Head of Data decision, 2026-11-24)
+Change: `docker-compose.yml` simulator mount `./data:/data:ro,Z` → `./data:/data:ro,z` (shared label, so several
+containers and parallel stacks can read the CSVs; CLAUDE.md allows `:z` if shared). README and this runbook updated.
+```
+$ docker compose config | grep -B2 -A4 'target: /data'
+      - type: bind
+        source: /home/weedo/Projects/mini-data-platform/data
+        target: /data
+        read_only: true
+        bind:
+          selinux: z
+$ docker compose up -d --force-recreate simulator           # on the running stack, 15:44 UTC
+$ docker compose ps  → postgres Up 20 minutes (healthy); simulator Up 6 seconds (healthy)
+$ docker compose exec -T simulator ls -l /data
+-rw-r--r--. 1 1000 1000  4779 Nov 24 14:09 customers.csv
+-rw-r--r--. 1 1000 1000 10431 Nov 24 14:09 orders.csv
+-rw-r--r--. 1 1000 1000  3232 Nov 24 14:09 products.csv
+$ docker compose logs --since 2m simulator → seed skipped ×3, replica identity already FULL ×3, INSERT order 1404
+$ docker inspect -f '{{range .Mounts}}{{.Destination}} mode={{.Mode}}{{end}}' mini-data-platform-simulator-1 → /data mode=ro,z
+$ ls -Z data/            (identical before and after the recreate)
+unconfined_u:object_r:user_home_t:s0 customers.csv     (orders.csv, products.csv the same)
+```
+**Finding:** the expected `container_file_t:s0` label did **not** appear, and the old `:Z` never applied
+`container_file_t:s0:cX,cY` either. Cause: host SELinux is `Enforcing`, but the Docker CE 29.10.0 daemon runs
+without SELinux support (`docker info --format '{{json .SecurityOptions}}'` → `["name=seccomp,profile=builtin","name=cgroupns"]`,
+container `ProcessLabel`/`MountLabel` empty, no `/etc/docker/daemon.json`). Docker then ignores `z`/`Z`, and the
+containers are not SELinux-confined, so the CSVs are readable whatever their label is. I did not change the daemon
+configuration, because it is system-wide and outside this project; that is the owner's decision.
+
+Proof of the label semantics with an SELinux-enabled engine (rootless Podman 6.2.0, a copy of `customers.csv` in a scratch dir, `busybox:1.37.0`; the image was removed afterwards):
+```
+:z, two containers one after another → both read it (61 lines); ls -Z → system_u:object_r:container_file_t:s0
+:Z                                    → ls -Z → system_u:object_r:container_file_t:s0:c868,c933   (private MCS pair)
+another container, plain :ro, on the :Z dir → wc: /data/customers.csv: Permission denied
+```
+So `:z` is the correct choice for a mount that several containers share. It becomes effective as soon as the engine
+enforces SELinux (Podman, or Docker with `"selinux-enabled": true`). Result: **PASS** for the compose change and the
+health of the recreated simulator. The `ls -Z` check is **not applicable** on this host (the daemon has no SELinux support).
+
