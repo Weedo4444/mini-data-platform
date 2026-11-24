@@ -1,0 +1,102 @@
+# Mini Data Platform – Docker Compose stack.
+# Task 1: postgres (CDC-ready source DB) + simulator (Python business process).
+# Later tasks add kafka, schema-registry, connect, spark, minio, init jobs on the same network.
+# Decisions: docs/adr/0001-task-1-source-db-and-simulator.md (section 2 = postgres, 3.7 = simulator).
+# No `version:` key on purpose: it is obsolete in Compose v2 and only produces a warning.
+
+name: mini-data-platform
+
+# Shared defaults for every long-running service, so new services stay consistent.
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  networks:
+    - platform
+
+services:
+  postgres:
+    <<: *service-defaults
+    image: postgres:16.16-trixie
+    # Server flags here (not an init SQL file) so they also apply to an existing volume.
+    # wal_level=logical is needed by Debezium in Task 2; setting it now avoids a restart later.
+    # max_slot_wal_keep_size caps WAL kept by an inactive replication slot so a stopped connector
+    # cannot fill the disk (ADR 0001 section 2).
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_slot_wal_keep_size=1024MB
+      - -c
+      - timezone=UTC
+    environment:
+      # `:?` makes compose fail loudly when .env is missing instead of starting without a password.
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-shop}
+    volumes:
+      # PGDATA of the 16.x image; PG 18+ moved it, so a major upgrade needs a new ADR.
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      # Loopback only: host access for debugging, never exposed on the LAN.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    healthcheck:
+      # TCP (-h 127.0.0.1), not the socket: during first init the entrypoint runs a temporary
+      # socket-only server, and a socket check could report healthy before the real server is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    stop_grace_period: 30s
+
+  simulator:
+    <<: *service-defaults
+    build:
+      context: ./simulator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Connection: fixed in-network values; containers always reach the DB as postgres:5432.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-shop}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Fixed: must match the bind mount target below.
+      DATA_DIR: /data
+      # Overridable from the shell or .env (spec AC15-AC18), e.g. `SIM_MODE=demo docker compose up -d simulator`.
+      RESET_DATA: ${RESET_DATA:-false}
+      SIM_MODE: ${SIM_MODE:-normal}
+      SIM_MAX_EVENTS: ${SIM_MAX_EVENTS:-0}
+      # Empty string = not set: the defaults of these depend on SIM_MODE, so compose must not
+      # inject a fixed value that would override the mode default. The simulator treats "" as unset.
+      SIM_INTERVAL_SEC: ${SIM_INTERVAL_SEC:-}
+      SIM_PURGE_AFTER_SEC: ${SIM_PURGE_AFTER_SEC:-}
+      SIM_SEED: ${SIM_SEED:-}
+    volumes:
+      # Read-only seed CSVs. `z` (lowercase) = SHARED SELinux label for Fedora: any container may read it.
+      # Not `Z` (private label): with `Z` the last container that mounts ./data (e.g. a second `-p test` stack
+      # or a later service) relabels it with its own MCS categories and locks the others out.
+      - ./data:/data:ro,z
+    healthcheck:
+      # The simulator touches /tmp/heartbeat at least every 5 s (also while idle after SIM_MAX_EVENTS),
+      # so a stale file means the main loop is stuck. Uses only the image's python, no extra tools.
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/tmp/heartbeat')<30 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # Covers the in-code DB wait (~60 s) plus the seed load.
+      start_period: 90s
+
+networks:
+  # No fixed `name:`: compose prefixes it with the project name, so a second stack
+  # (e.g. `-p test`) gets its own isolated network.
+  platform:
+
+volumes:
+  pg_data:
