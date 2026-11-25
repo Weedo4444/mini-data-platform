@@ -1,0 +1,35 @@
+# Confluent AVRO converter 7.7.13 + its runtime closure (31 jars) for the custom Connect image.
+# Format: "<sha256>  <url>", one jar per line. Source of truth: ADR 0002 "Verified versions".
+# Lines starting with # and blank lines are ignored by connect/Dockerfile. To upgrade, follow the ADR procedure
+# (Hub package lib/ = jar set, Maven .sha1 = second checksum source); keep CP minor = AK minor of the Connect image.
+02bab5795f6b62505cbded787750a24c6a0e5828d5286ff513eabc5a6cadd5f5  https://packages.confluent.io/maven/io/confluent/kafka-connect-avro-converter/7.7.13/kafka-connect-avro-converter-7.7.13.jar
+55f57437ea1bb97e9330a7c55e9221588aac094a7e027671f850e6a673b0d107  https://packages.confluent.io/maven/io/confluent/kafka-connect-avro-data/7.7.13/kafka-connect-avro-data-7.7.13.jar
+3377bf4e5218144972453151f3878f1b58518ba82c312dfad2cb4bb561fe6fed  https://packages.confluent.io/maven/io/confluent/kafka-avro-serializer/7.7.13/kafka-avro-serializer-7.7.13.jar
+71a3ef9572d98fb312735b5b51a4f696abce431c7f36cf84931f5df355498401  https://packages.confluent.io/maven/io/confluent/kafka-schema-serializer/7.7.13/kafka-schema-serializer-7.7.13.jar
+0ccceda6409123f20b05604f26562f8bad8ec1fbed4ddf9b2186914a994dcb0c  https://packages.confluent.io/maven/io/confluent/kafka-schema-converter/7.7.13/kafka-schema-converter-7.7.13.jar
+ef58ab41bda1a4528810eaf80725c9b3b484f5aedd81a33f07272cbb69bd6f6f  https://packages.confluent.io/maven/io/confluent/kafka-schema-registry-client/7.7.13/kafka-schema-registry-client-7.7.13.jar
+e5d8cf1c87dfc466d519508af204a11657128c13f593001e9cfd66e5217a4580  https://packages.confluent.io/maven/io/confluent/common-utils/7.7.13/common-utils-7.7.13.jar
+71b710c8e71bc58ebdc6945176434e1f16830ba9f2891adad226796ee595d0bd  https://repo1.maven.org/maven2/io/confluent/logredactor/1.0.18/logredactor-1.0.18.jar
+32a3670e4d15a02d2d9cfd251a7947b4a37266ed8d685176a6deb60833781fe7  https://repo1.maven.org/maven2/io/confluent/logredactor-metrics/1.0.18/logredactor-metrics-1.0.18.jar
+b3c55da4c58304f823f4a2161a308888b9e7b8bc1c7387a4fa3ca1cd48617f93  https://repo1.maven.org/maven2/org/apache/avro/avro/1.11.5/avro-1.11.5.jar
+27bb5d40f37c3bb7205b4a0540247df057715e9f6cbbd97d626ab8b50318bb04  https://repo1.maven.org/maven2/org/apache/commons/commons-compress/1.26.1/commons-compress-1.26.1.jar
+4eeeae8d20c078abb64b015ec158add383ac581571cddc45c68f0c9ae0230720  https://repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.18.0/commons-lang3-3.18.0.jar
+d1e417901235fae3aa0cb9736baeaf5b74de7349817d1c72390d82e3d83d3a97  https://repo1.maven.org/maven2/commons-io/commons-io/2.16.0/commons-io-2.16.0.jar
+ec87bfb55f22cbd1b21e2190eeda28b2b312ed2a431ee49fbdcc01812d04a5e4  https://repo1.maven.org/maven2/commons-codec/commons-codec/1.16.1/commons-codec-1.16.1.jar
+825fa72dfb9e2f8a642322f1390dbac22c30d15ebd6dc6b3772158821ee124eb  https://repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.18.11/jackson-core-2.18.11.jar
+075ad94a76c3edf83e1972dc26f476361eb6b9d0e260d93fc11105509bc79cab  https://repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.18.11/jackson-databind-2.18.11.jar
+9eab0d36da981645392427eedcb087e13be542488e37f935723dc0be50d18a53  https://repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.18.11/jackson-annotations-2.18.11.jar
+fc8b46cce9ab081a8c0995c79bd58d8bf190c0897cc1a39b929002bd0d2a9c6a  https://repo1.maven.org/maven2/com/fasterxml/jackson/dataformat/jackson-dataformat-csv/2.18.11/jackson-dataformat-csv-2.18.11.jar
+efb0704bc8c9ff1eab7f1f8d0aabe3365d601b875b6dfc2a89ff750f9e0a8d2f  https://repo1.maven.org/maven2/com/fasterxml/jackson/datatype/jackson-datatype-jdk8/2.18.11/jackson-datatype-jdk8-2.18.11.jar
+bd7fa227591fb8509677d0d1122cf95158f3b8a9f45653f58281d879f6dc48c5  https://repo1.maven.org/maven2/com/google/guava/guava/32.0.1-jre/guava-32.0.1-jre.jar
+a171ee4c734dd2da837e4b16be9df4661afab72a41adaf31eb84dfdaf936ca26  https://repo1.maven.org/maven2/com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar
+b372a037d4230aa57fbeffdef30fd6123f9c0c2db85d0aced00c91b974f33f99  https://repo1.maven.org/maven2/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar
+766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7  https://repo1.maven.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar
+e316255bbfcd9fe50d165314b85abb2b33cb2a66a93c491db648e498a82c2de1  https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar
+9e6814cb71816988a4fd1b07a993a8f21bb7058d522c162b1de849e19bea54ae  https://repo1.maven.org/maven2/com/google/errorprone/error_prone_annotations/2.18.0/error_prone_annotations-2.18.0.jar
+f02a95fa1a5e95edb3ed859fd0fb7df709d121a35290eff8b74dce2ab7f4d6ed  https://repo1.maven.org/maven2/com/google/j2objc/j2objc-annotations/2.8/j2objc-annotations-2.8.jar
+c8b5c3472d4db594a865b2e47f835d07fb8b1415eeba559dccfb0a6945f033cd  https://repo1.maven.org/maven2/com/google/re2j/re2j/1.6/re2j-1.6.jar
+69ff84463d1d7cc5cfdb8baf2b6e5f7af153d351bf0dbee3bbc8916247afac74  https://repo1.maven.org/maven2/com/eclipsesource/minimal-json/minimal-json/0.9.5/minimal-json-0.9.5.jar
+880c9d896e4b74a06c549c15ca496450165d6909fa15d7e662bee8f6a66d7afa  https://repo1.maven.org/maven2/org/yaml/snakeyaml/2.0/snakeyaml-2.0.jar
+59573c4d6357c2121d40069959879cf008783cc8208dc5123f759b0e6a0077ad  https://repo1.maven.org/maven2/io/swagger/core/v3/swagger-annotations/2.1.10/swagger-annotations-2.1.10.jar
+d3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0  https://repo1.maven.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar
