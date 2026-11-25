@@ -1,0 +1,4 @@
+# Build context = connect/. Only the lock file is needed by the Dockerfile; keep the connector JSON and the
+# control script out so editing them never triggers a rebuild.
+*
+!jars.lock
