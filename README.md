@@ -6,7 +6,8 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 
 ## Status
 - [x] Task 1 – Python simulator → PostgreSQL
-- [ ] Task 2 – Debezium CDC (in progress; Kafka + Schema Registry introduced here, completed in Task 3)
+- [x] Task 2 – Debezium CDC (Kafka + Schema Registry introduced here, completed in Task 3) –
+  [release report](docs/handovers/task-2-release.md)
 - [ ] Task 3 – Kafka + Schema Registry + consumer
 - [ ] Task 4 – Spark Structured Streaming
 - [ ] Task 5 – MinIO + Delta Lake
@@ -42,7 +43,8 @@ docker compose ps               # every service "(healthy)"; connect-init "Exite
 ```
 Start order (enforced by healthchecks + `depends_on`): postgres → simulator; kafka → schema-registry → connect
 (healthy only after the AVRO converter is loaded) → connect-init (also waits for the simulator) registers the
-Debezium connector `shop-postgres-cdc`. Expect the connector `RUNNING` about 2 minutes after `up -d` on a warm cache.
+Debezium connector `shop-postgres-cdc`. Measured in the release test: connector `RUNNING` ~35 s after
+`down -v && up -d --build` on a warm build cache (the first build also downloads the images and 31 jars).
 Compose refuses to start if `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing (`required variable ... is missing`).
 
 **Check that it works**
@@ -51,7 +53,7 @@ docker compose logs simulator | grep -i loaded     # loaded 60 / 40 / 120 rows i
 make psql                                          # interactive psql inside the container
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SHOW wal_level"'   # logical
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT max(order_id) FROM orders"'  # grows over time
-docker compose logs connect-init | tail -3         # "registered shop-postgres-cdc: HTTP 201" ... "are RUNNING"
+docker compose logs connect-init | tail -3         # "HTTP 201 (created)" (later runs: "PUT skipped") ... "are RUNNING"
 make cdc-status                                    # connector + task RUNNING
 make topics                                        # shop.public.customers / products / orders, __debezium-heartbeat.shop, _connect-*, _schemas
 make subjects                                      # shop.public.<table>-key / -value (+ __debezium-heartbeat.shop-key / -value)
@@ -107,7 +109,7 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 
 ### CDC runbook (Task 2)
 Decisions: [ADR 0002](docs/adr/0002-task-2-cdc-debezium-kafka-avro.md). Full runbook and the clean-start result:
-`docs/handovers/task-2-release.md`.
+[docs/handovers/task-2-release.md](docs/handovers/task-2-release.md).
 
 **Where things are.** Connector `shop-postgres-cdc` (config `connect/shop-postgres-cdc.json`, script
 `connect/cdc-ctl.sh`), slot `shop_cdc_slot`, publication `shop_cdc_publication` (`FOR ALL TABLES`), topics
@@ -142,14 +144,23 @@ incompatible schema, invalidated slot) stays `FAILED` on purpose: read `docker c
 - Host client cannot reach Kafka → it must use `localhost:<KAFKA_HOST_PORT>` (the advertised host listener), not
   `kafka:29092`. A producer to a non-existent topic times out: `auto.create.topics.enable=false` on purpose.
 - Container `OOMKilled` (`docker inspect -f '{{.State.OOMKilled}}' <container>`) → raise `mem_limit`, not the heap.
-- A removed `CONNECT_*` setting still seems active → the Debezium image keeps its worker properties in an anonymous
-  volume (`/kafka/config`) that compose reuses on recreate; run
-  `docker compose up -d --force-recreate --renew-anon-volumes connect` (no data loss: Connect state is in Kafka).
+- Worker config: `/kafka/config` is a `tmpfs`, so the entrypoint rebuilds `connect-distributed.properties` from the
+  `CONNECT_*` variables on every start and a removed variable cannot linger. Changed a variable → just
+  `docker compose up -d connect` (no data loss: Connect state is in the `_connect-*` topics).
+- Task `FAILED` after Postgres was **stopped** (not restarted) → while the container is gone its DNS name
+  `postgres` does not resolve, Debezium's restart fails with `UnknownHostException: postgres` / `Couldn't obtain
+  encoding for database shop`, and Connect marks that non-retriable. Start Postgres, then `make cdc-restart`.
+- `docker compose stop postgres` takes 30 s and the next start logs `database system was not properly shut down;
+  automatic recovery in progress` → Postgres waits for the Debezium walsender at shutdown and is SIGKILLed after
+  `stop_grace_period`. Committed data is safe (WAL recovery), but for planned maintenance stop Connect first:
+  `docker compose stop connect && docker compose stop postgres` (clean stop in ~1 s), then start both.
 
 **`RESET_DATA` and Kafka.** Capture continues by itself after a simulator reset (publication `FOR ALL TABLES`).
 Old events stay in the topics, the `DROP` emits **no** `d` events, and the reload re-issues the same keys
 (customers 1–60, products 1–40, orders 1001–1120 and again 1121+): the topics then hold **two generations of
-keys**. Any replay must start at the current generation or follow a full reset.
+keys**. Any replay must start at the current generation or follow a full reset (release test: after a reset a
+full-topic replay of orders gave 444 rows, the replay from the generation start gave 162 = Postgres). Procedure: the
+two simulator commands under "Simulator settings" above, nothing else (no Connect / Postgres / REST command).
 
 **Full CDC reset.** Simplest: `make reset && make up` (`down -v`: all data, topics, schemas, offsets). Without
 touching Postgres data: delete the connector (`docker compose exec connect curl -X DELETE

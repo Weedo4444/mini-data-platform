@@ -29,3 +29,9 @@ FROM quay.io/debezium/connect:2.7.4.Final
 # Own plugin directory under plugin.path (/kafka/connect): Connect's per-plugin class loader keeps the converter's
 # Jackson 2.18 / Guava 32 / Avro 1.11.5 away from Kafka's /kafka/libs and from the Debezium connector's jars.
 COPY --from=fetch /home/curl_user/jars/ /kafka/connect/confluent-avro-converter/
+
+# /kafka/config is a tmpfs in docker-compose.yml (review nit 4), so the entrypoint rebuilds the worker properties
+# from config.orig + CONNECT_* on every start and a removed variable cannot linger. config.orig only has Kafka's
+# default log4j file; copy the image's Debezium one over it so the tmpfs start logs exactly like before
+# (stdout + connect-service.log, with the dbz connector context in every line).
+RUN cp /kafka/config/log4j.properties /kafka/config.orig/log4j.properties

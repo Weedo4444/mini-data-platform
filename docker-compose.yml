@@ -136,10 +136,13 @@ services:
     healthcheck:
       # The small heap stops the probe JVM from inheriting the broker's 512 MB KAFKA_HEAP_OPTS.
       test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null"]
-      interval: 10s
+      # Each probe starts a JVM (~64 MB, 1-2 s CPU): probe every 5 s only while starting (start_interval, so
+      # dependants still start quickly), then every 30 s. 4 x 30 s = unhealthy after ~2 min of failures.
+      interval: 30s
+      start_interval: 5s
+      start_period: 60s
       timeout: 10s
-      retries: 12
-      start_period: 30s
+      retries: 4
     # Room for a controlled shutdown (leadership handover, clean log close) before SIGKILL.
     stop_grace_period: 30s
 
@@ -204,6 +207,12 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-shop}
       HEAP_OPTS: -Xms256m -Xmx640m
+    # The image declares /kafka/config as a VOLUME, and the entrypoint only appends/replaces CONNECT_* keys there,
+    # so with an anonymous volume a REMOVED variable would stay active after recreate. A tmpfs is empty on every
+    # start: the entrypoint copies config.orig and re-applies the env, so the worker config always equals compose.
+    # No state is lost: configs/offsets/status live in the _connect-* topics. uid 1001 = the image's kafka user.
+    tmpfs:
+      - /kafka/config:uid=1001,gid=1001,mode=0755,size=16m
     ports:
       - "127.0.0.1:${CONNECT_HOST_PORT:-8083}:8083"
     mem_limit: 1g
