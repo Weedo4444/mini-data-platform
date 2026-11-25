@@ -79,3 +79,19 @@ Read every changed file. Diffed `jars.lock` against the ADR block. Checked the e
 the plugin dir inside the container. Ran `make test`, `make topics`, `make subjects`, `make cdc-status` (exit 0, RUNNING),
 host curl against 8083/8081, and psql SELECTs for slot/publication. I did not read `.env`, ran no `down -v`, did not
 restart services, and did not commit.
+
+## Re-review round 2 (diff `24fc83b..HEAD` = 25f07bf), 2026-11-25
+
+### Verdict: **APPROVE** (0 blocking; round-1 blocking 1 and nits 1 and 8 resolved)
+
+| Item | Result | Evidence |
+|---|---|---|
+| Blocking 1 (false PASS on old events) | **Resolved** | `smoke_test.sh` takes `T0_MS` right before the fixture. `SINCE` keeps only events with `source.ts_ms >= T0`. AC9 requires exactly `cud` for the test rows plus the price change on the u event after T0. AC8 requires a `u` after T0 per master table. AC7 requires `c`/`u` after T0. AC22 requires `c,u,d` (customers/products) and `c,u` (orders) after T0. The new LIVE check requires a `c` event for the newest PG `order_id`. **Negative test (mine):** `SMOKE_T0_MS=now+1h make test` → AC7, AC8, AC9, AC22×3 FAIL (6), `SMOKE TEST: 6 FAILED`, exit ≠ 0; AC2–AC6, AC10, AC11, LIVE still PASS as expected. **Positive (mine):** `make test` → 15/15 PASS, exit 0 (since T0: customers `c=1 u=10 d=1`, products `c=1 u=15 d=1`, orders `c=49 u=120 d=4`; LIVE order_id 3009). |
+| Nit 1 (dead decode check) | **Resolved** | stderr goes to `$TMP/ac22-$t.err`, which is grepped for `Unknown magic byte / Error deserializing / SerializationException / Schema … not found`; `decode_err=[]` is shown on FAIL |
+| Nit 8 (needless PUT) | **Resolved** | `cdc-ctl.sh` `config_unchanged`: GET config, normalise to sorted `"k":"v"` pairs without `name`, compare with the file. Any doubt (non-200, a backslash in either side) falls back to the PUT. I ran the same pipeline on the host: live config vs file → identical (37 pairs). busybox `sh -n` in `curlimages/curl:8.23.0` OK. The restart step still runs after a skip. On a clean start the connector does not exist yet → PUT 201, so AC17's log expectation still holds |
+
+**New nits (optional)**
+- R2-1 `smoke_test.sh` `SINCE`: a line that is neither JSON nor `key\tvalue` raises a Python error, and `sinceval` then returns empty. The checks fail closed (the `[ "" -gt 0 ]` error → FAIL), which is safe, but the message is unclear. Wrap the parse in try/except and skip the line. [data-engineer]
+- R2-2 T0 uses the host clock and `source.ts_ms` uses the Postgres commit time. Both come from the same kernel clock, so this is fine on one host. Document it if the stack ever goes remote. [data-engineer]
+
+Open round-1 nits 2–7 are unchanged (optional, not re-raised). No point was requested twice.

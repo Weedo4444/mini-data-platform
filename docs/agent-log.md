@@ -113,3 +113,4 @@ Format:
 - Artefacts: `docs/handovers/task-2-review.md`. Verdict **REQUEST CHANGES**: 1 blocking (smoke test can false-PASS on fixture/CDC events left by earlier runs, because AC9/AC22/AC7 are not anchored to the run's start time; owner data-engineer), 8 nits.
 - Problems / fixes: my first psql check used `$$…$$` inside a double-quoted bash string and the shell expanded it; I re-ran it with proper quoting. AC12–AC18/AC23 were not run (they restart or reset services; release scope). I did not read `.env`, did not edit code and did not commit.
 - Handover to: orchestrator → data-engineer (blocking 1), then re-review; Head of Data before merge.
+- Re-review round 2 (25f07bf): blocking 1 and nits 1/8 verified resolved. Negative test `SMOKE_T0_MS=now+1h make test` → 6 FAIL, exit ≠ 0; `make test` → 15/15 PASS, exit 0; config-compare pipeline gives identical output for live vs file. Verdict **APPROVE** (2 new optional nits). No restart/reset, `.env` not read, no commit.
