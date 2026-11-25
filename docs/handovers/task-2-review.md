@@ -95,3 +95,21 @@ restart services, and did not commit.
 - R2-2 T0 uses the host clock and `source.ts_ms` uses the Postgres commit time. Both come from the same kernel clock, so this is fine on one host. Document it if the stack ever goes remote. [data-engineer]
 
 Open round-1 nits 2–7 are unchanged (optional, not re-raised). No point was requested twice.
+
+## Release-delta review (diff `e77891e..HEAD` = 6b4d98d, dfbb639), 2026-11-25
+
+### Verdict: **APPROVE** (0 blocking, 2 optional nits)
+
+| Change | Result | Evidence |
+|---|---|---|
+| Nit 4: `tmpfs: /kafka/config` on `connect` (`docker-compose.yml:210-215`) + Dockerfile `cp log4j.properties → config.orig` | **Resolved** | Live container: `HostConfig.Tmpfs` = `/kafka/config:uid=1001,gid=1001,mode=0755,size=16m`. `mount` shows tmpfs owned by uid 1001 (= `id` of the process). `/kafka/config` is no longer an anonymous volume (only `/kafka/data`, `/kafka/logs` remain; unused). The entrypoint copies `config.orig/*` (line 272) and re-applies `CONNECT_*`: `config.providers=env`, `group.id=shop-connect`, `offset.flush.interval.ms=10000` present. `log4j.properties` in config = config.orig (Debezium format, connector context in log lines). No state lost: configs/offsets live in `_connect-*` |
+| Nit 5: Kafka healthcheck `interval: 30s`, `start_interval: 5s`, `start_period: 60s`, `retries: 4` | **OK** | `docker compose config -q` clean. Engine 29.10 / Compose 5.8 support `start_interval`; `docker inspect` shows `StartInterval: 5s`, `Interval: 30s`. Unhealthy after ~2 min of failures, which is fine for a dependency gate |
+| F1: AC11 over orders events since T0, min 20 (`smoke_test.sh:374-385`); SINCE try/except (R2-1) | **Resolved** | AC11 now uses `lat_n`/`lat_p95` from `SINCE` on the AC22 read and FAILs below `SMOKE_AC11_MIN_EVENTS` (no near-empty PASS). Malformed lines are counted in `bad=` and named on stderr. AC7/AC8 messages drop the whole-topic latency. **`make test` on the post-release stack (which still holds the AC13–AC23 outage backlog): 15/15 PASS, exit 0; AC11 `p95=472 ms over 189 events since T0`**, AC7 `r=121` |
+| Spec AC7/AC11 wording, CDCSTAT `$1` window + `latency_n`, clock note (R2-2) | **OK** | AC7 explains `r` (121 = 120 seed + 1 on a clean start, larger on late registration). AC11 is T0-windowed with `latency_n ≥ 20`. CDCSTAT defaults to `0`, so its other callers (AC7, AC8) are unchanged |
+| README runbook | **OK** | tmpfs replaces the `--renew-anon-volumes` advice. New items: Postgres *stop* → FAILED task (`UnknownHostException`, then `make cdc-restart`), clean maintenance order (stop connect before postgres), two-generation replay numbers, measured start time (~35 s). Consistent with the release handover §8 / L2 |
+
+The 9 ` ERROR ` lines in `logs connect` are all from 16:47–16:56, i.e. the release's intentional outage tests (AC14 SR/Kafka, AC15, AC23). The handover records 0 after the clean start. Not a finding.
+
+**Nits (optional)**
+- RD-1 `infra/smoke_test.sh:35-54`: the comment says the helpers are "verbatim" from the spec, but the spec's `CDCSTAT` now takes a `$1` window and prints `latency_n`. The smoke copy does not (it uses `SINCE` for AC11). Sync the copy or reword the comment. [data-engineer]
+- RD-2 `docker-compose.yml` `connect`: the unused anonymous volumes `/kafka/data` and `/kafka/logs` from the base image still pile up on every recreate (`docker volume prune` cleans them). Cosmetic. [devops-engineer]

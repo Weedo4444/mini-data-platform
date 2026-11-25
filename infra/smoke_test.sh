@@ -37,7 +37,7 @@ pass() { echo "PASS $1 $2"; }
 fail() { echo "FAIL $1 $2"; FAILS=$((FAILS + 1)); }
 info() { echo "---- $*"; }
 
-# ---- spec helpers (docs/specs/task-2.md, block 5), verbatim except `docker compose` -> $COMPOSE -------------------
+# ---- spec helpers (docs/specs/task-2.md, block 5), adapted: `docker compose` -> $COMPOSE; CDCSTAT window/latency_n are handled by SINCE here -------------------
 # SQL on stdin; the variables expand inside the container, so no credentials appear on the host.
 # shellcheck disable=SC2016  # single quotes on purpose: expansion must happen in the container, not here
 PSQL() { $COMPOSE exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA -v ON_ERROR_STOP=1'; }
