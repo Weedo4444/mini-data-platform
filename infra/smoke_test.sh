@@ -16,6 +16,7 @@
 #   COMPOSE                 default "docker compose" (same override as the Makefile, e.g. "docker compose -p test")
 #   SMOKE_MIN_STREAM_SEC    default 300 – minimum streaming time since the snapshot before AC7/AC22 (demo mode: lower)
 #   SMOKE_READY_SEC         default 300 – how long the preflight waits for the connector and topics
+#   SMOKE_AC11_MIN_EVENTS   default 20 – minimum orders events since T0 for the AC11 p95
 #   SMOKE_T0_MS             test knob only: override the "new events" anchor (a future value must make the
 #                           T0-anchored checks AC7/AC8/AC9/AC22 FAIL – that is how the check itself is tested)
 # Needs on the host: bash, docker compose, python3 (no jq, no host ports: everything runs through `compose exec`,
@@ -78,19 +79,31 @@ v = ops.get(k, 0) if len(k) == 1 else kv.get(k, "None")
 print(v)' "$1" "$2"; }
 
 # Events committed at or after T0 only: SINCE <file> <t0_ms> [substring]
-# prints "seq=<ops in topic order> c=N u=N d=N r=N". Accepts plain value lines and print.key lines ("<key>\t<value>").
+# prints "seq=<ops in topic order> c=N u=N d=N r=N lat_n=N lat_p95=MS|None bad=N". Accepts plain value lines and
+# print.key lines ("<key>\t<value>"). lat_* = capture latency (ts_ms - source.ts_ms) of non-snapshot events since T0.
+# A line that does not parse (e.g. cut off when `timeout` stops the consumer) is skipped, counted in bad= and named
+# on stderr, so the checks report a clear reason instead of failing on an empty value.
 SINCE() { python3 -c '
 import sys, json, collections
 un = lambda v: next(iter(v.values())) if isinstance(v, dict) and len(v) == 1 else v
 path, t0 = sys.argv[1], int(sys.argv[2]); sub = sys.argv[3] if len(sys.argv) > 3 else ""
-seq = []
-for l in open(path):
+seq, lat, bad = [], [], 0
+for no, l in enumerate(open(path), 1):
     if not l.startswith("{") or sub not in l: continue
-    try: e = json.loads(l)
-    except ValueError: e = json.loads(l.split("\t", 1)[1])
-    if un(e["source"]["ts_ms"]) >= t0: seq.append(e["op"])
-n = collections.Counter(seq)
-print("seq=%s c=%d u=%d d=%d r=%d" % ("".join(seq), n["c"], n["u"], n["d"], n["r"]))' "$@"; }
+    try:
+        try: e = json.loads(l)
+        except ValueError: e = json.loads(l.split("\t", 1)[1])
+        ts, op = un(e["source"]["ts_ms"]), e["op"]
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError) as x:
+        bad += 1
+        sys.stderr.write("SINCE: skipped malformed line %d of %s (%s): %.80s\n" % (no, path, type(x).__name__, l.strip()))
+        continue
+    if ts >= t0:
+        seq.append(op)
+        if op != "r" and un(e.get("ts_ms")) is not None: lat.append(un(e["ts_ms"]) - ts)
+n = collections.Counter(seq); lat.sort()
+p95 = lat[int(0.95 * (len(lat) - 1))] if lat else None
+print("seq=%s c=%d u=%d d=%d r=%d lat_n=%d lat_p95=%s bad=%d" % ("".join(seq), n["c"], n["u"], n["d"], n["r"], len(lat), p95, bad))' "$@"; }
 # Pulls one number out of a SINCE line: sinceval '<line>' c
 sinceval() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 
@@ -239,24 +252,20 @@ else
     fail AC6 "bytes:$bytes_info | $ftypes"
 fi
 
-# AC7 + AC11 – orders: r/c/u/d all present, before images, purged rows were CANCELLED, p95 latency.
+# AC7 – orders: r/c/u/d all present, before images, purged rows were CANCELLED.
 # The whole-topic counts prove the history; c and u since T0 prove that capture is alive in this run (the purge d
-# is rare, ~2/min, so it is only required over the whole topic).
+# is rare, ~2/min, so it is only required over the whole topic). The whole-topic latency from CDCSTAT is dropped
+# from the message: after an outage the topic keeps the delayed backlog for 7 days, so it is not today's latency.
 ostat=$(CDCSTAT <"$TMP/orders.json")
 onew=$(SINCE "$TMP/orders.json" "$T0_MS")
+ostat_hist="${ostat% latency_p95_ms=*}"
 if [ -n "$ostat" ] && [ "$(statval "$ostat" r)" -gt 0 ] && [ "$(statval "$ostat" c)" -gt 0 ] \
    && [ "$(statval "$ostat" u)" -gt 0 ] && [ "$(statval "$ostat" d)" -gt 0 ] \
    && [ "$(statval "$ostat" before_null_on_u_d)" = 0 ] && [ "$(statval "$ostat" d_not_cancelled)" = 0 ] \
    && [ "$(sinceval "$onew" c)" -gt 0 ] && [ "$(sinceval "$onew" u)" -gt 0 ]; then
-    pass AC7 "orders: $ostat | since T0: c=$(sinceval "$onew" c) u=$(sinceval "$onew" u)"
+    pass AC7 "orders: $ostat_hist | since T0: c=$(sinceval "$onew" c) u=$(sinceval "$onew" u) latency_p95_ms=$(sinceval "$onew" lat_p95)"
 else
-    fail AC7 "orders: ${ostat:-<no events>} | since T0: c=$(sinceval "$onew" c) u=$(sinceval "$onew" u) (need > 0)"
-fi
-p95=$( [ -n "$ostat" ] && statval "$ostat" latency_p95_ms || echo None)
-if [ "$p95" != None ] && [ "$p95" -le 5000 ]; then
-    pass AC11 "latency_p95_ms=$p95 (<= 5000)"
-else
-    fail AC11 "latency_p95_ms=$p95"
+    fail AC7 "orders: ${ostat_hist:-<no events>} | since T0: c=$(sinceval "$onew" c) u=$(sinceval "$onew" u) bad_lines=$(sinceval "$onew" bad) (need c, u > 0)"
 fi
 
 # AC8 – master data: snapshot sizes and streamed updates. "Streamed updates" must include at least one u committed
@@ -267,13 +276,15 @@ cstat=$(CDCSTAT <"$TMP/customers.json")
 pstat=$(CDCSTAT <"$TMP/products.json")
 cnew=$(SINCE "$TMP/customers.json" "$T0_MS")
 pnew=$(SINCE "$TMP/products.json" "$T0_MS")
+# Whole-topic latency dropped from the message for the same reason as in AC7 (AC11 is the latency check).
+cstat_hist="${cstat% latency_p95_ms=*}"; pstat_hist="${pstat% latency_p95_ms=*}"
 if [ -n "$cstat" ] && [ -n "$pstat" ] \
    && [ "$(statval "$cstat" r)" -eq 60 ] && [ "$(sinceval "$cnew" u)" -gt 0 ] \
    && [ "$(statval "$pstat" r)" -eq 40 ] && [ "$(sinceval "$pnew" u)" -gt 0 ] \
    && [ "$(statval "$cstat" before_null_on_u_d)" = 0 ] && [ "$(statval "$pstat" before_null_on_u_d)" = 0 ]; then
-    pass AC8 "customers: $cstat u_since_T0=$(sinceval "$cnew" u) | products: $pstat u_since_T0=$(sinceval "$pnew" u)"
+    pass AC8 "customers: $cstat_hist u_since_T0=$(sinceval "$cnew" u) | products: $pstat_hist u_since_T0=$(sinceval "$pnew" u)"
 else
-    fail AC8 "customers: ${cstat:-<no events>} u_since_T0=$(sinceval "$cnew" u) | products: ${pstat:-<no events>} u_since_T0=$(sinceval "$pnew" u)"
+    fail AC8 "customers: ${cstat_hist:-<no events>} u_since_T0=$(sinceval "$cnew" u) | products: ${pstat_hist:-<no events>} u_since_T0=$(sinceval "$pnew" u)"
 fi
 
 # AC9 (fixture result) – the test-row events committed since T0 are exactly c, u, d in this order (older fixture
@@ -359,6 +370,19 @@ for t in $TABLES; do
         fail AC22 "$t: ops=[$ops] $since_txt (need > 0: $need_new) decode_err=[$decode_err] sample: $(printf '%s' "$sample" | cut -c1-300)"
     fi
 done
+
+# AC11 – capture latency of THIS run: p95 of (ts_ms - source.ts_ms) over orders events committed since T0, taken
+# from the AC22 read (the longest window after T0). Needs a minimum sample, so a near-empty window cannot PASS.
+AC11_MIN_EVENTS="${SMOKE_AC11_MIN_EVENTS:-20}"
+lnew=$(SINCE "$TMP/ac22-orders.txt" "$T0_MS")
+lat_n=$(sinceval "$lnew" lat_n); lat_p95=$(sinceval "$lnew" lat_p95)
+if [ "${lat_n:-0}" -lt "$AC11_MIN_EVENTS" ]; then
+    fail AC11 "only ${lat_n:-0} orders events since T0 (need >= $AC11_MIN_EVENTS for a p95); bad_lines=$(sinceval "$lnew" bad)"
+elif [ "$lat_p95" != None ] && [ "$lat_p95" -le 5000 ]; then
+    pass AC11 "latency_p95_ms=$lat_p95 (<= 5000) over $lat_n orders events since T0"
+else
+    fail AC11 "latency_p95_ms=$lat_p95 over $lat_n orders events since T0 (limit 5000)"
+fi
 
 if [ -n "$live_m" ] && grep "^{\"order_id\":$live_m}" "$TMP/ac22-orders.txt" | grep -q '"op":"c"'; then
     pass LIVE "newest order_id=$live_m in Postgres has its c event in shop.public.orders"
