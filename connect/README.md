@@ -24,7 +24,7 @@ Runs in the one-shot `connect-init` service (`curlimages/curl:8.23.0`, busybox `
 
 | Mode | What it does | Exit code |
 |---|---|---|
-| `register` | retries `PUT …/config` with backoff 2, 4, 8 … 15 s until 2xx or `CDC_WAIT_SEC` (default 300), logs `HTTP 201 (created)` / `HTTP 200 (updated)`, then runs `restart` | 0 when the connector + task are `RUNNING` |
+| `register` | skips the PUT if `GET …/config` already equals the file (no needless task restart); otherwise retries `PUT …/config` with backoff 2, 4, 8 … 15 s until 2xx or `CDC_WAIT_SEC` (default 300), logs `HTTP 201 (created)` / `HTTP 200 (updated)`, then runs `restart` | 0 when the connector + task are `RUNNING` |
 | `restart` | `POST …/restart?includeTasks=true&onlyFailed=true` (only FAILED instances), then polls the status for `CDC_RUNNING_TIMEOUT_SEC` (default 120) | 0 when `RUNNING`, 1 on timeout |
 | `status` | prints `GET …/status` | 0 only when the connector and all tasks are `RUNNING` |
 

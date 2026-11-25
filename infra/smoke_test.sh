@@ -7,13 +7,17 @@
 #   1. fixture: the six AC9 statements (insert -> update -> delete of one customer and one product). They clean up
 #      after themselves, and without them customers/products have no c/d events and AC22 cannot pass (ADR R1)
 #   2. wait until the stream has run for SMOKE_MIN_STREAM_SEC (orders need time to produce u and purge d events)
-#   3. checks AC2-AC8, AC9 (fixture result), AC10, AC11, AC22 – one PASS/FAIL line each
+#   3. checks AC2-AC8, AC9 (fixture result), AC10, AC11, AC22 and LIVE – one PASS/FAIL line each. Events that prove
+#      capture works now (fixture rows, new orders) must have source.ts_ms >= T0 (taken just before the fixture),
+#      because the topics keep 7 days of older events, including the fixture rows of earlier runs
 # It never stops services or resets data (AC12-AC18/AC23 are manual on purpose).
 #
 # Environment:
 #   COMPOSE                 default "docker compose" (same override as the Makefile, e.g. "docker compose -p test")
 #   SMOKE_MIN_STREAM_SEC    default 300 – minimum streaming time since the snapshot before AC7/AC22 (demo mode: lower)
 #   SMOKE_READY_SEC         default 300 – how long the preflight waits for the connector and topics
+#   SMOKE_T0_MS             test knob only: override the "new events" anchor (a future value must make the
+#                           T0-anchored checks AC7/AC8/AC9/AC22 FAIL – that is how the check itself is tested)
 # Needs on the host: bash, docker compose, python3 (no jq, no host ports: everything runs through `compose exec`,
 # so the test also works for a second project whose host ports differ).
 set -u
@@ -73,6 +77,23 @@ kv = dict(p.split("=", 1) for p in line[d_end:].split())
 v = ops.get(k, 0) if len(k) == 1 else kv.get(k, "None")
 print(v)' "$1" "$2"; }
 
+# Events committed at or after T0 only: SINCE <file> <t0_ms> [substring]
+# prints "seq=<ops in topic order> c=N u=N d=N r=N". Accepts plain value lines and print.key lines ("<key>\t<value>").
+SINCE() { python3 -c '
+import sys, json, collections
+un = lambda v: next(iter(v.values())) if isinstance(v, dict) and len(v) == 1 else v
+path, t0 = sys.argv[1], int(sys.argv[2]); sub = sys.argv[3] if len(sys.argv) > 3 else ""
+seq = []
+for l in open(path):
+    if not l.startswith("{") or sub not in l: continue
+    try: e = json.loads(l)
+    except ValueError: e = json.loads(l.split("\t", 1)[1])
+    if un(e["source"]["ts_ms"]) >= t0: seq.append(e["op"])
+n = collections.Counter(seq)
+print("seq=%s c=%d u=%d d=%d r=%d" % ("".join(seq), n["c"], n["u"], n["d"], n["r"]))' "$@"; }
+# Pulls one number out of a SINCE line: sinceval '<line>' c
+sinceval() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+
 # ---- 0. preflight ------------------------------------------------------------------------------------------------
 info "preflight: waiting up to ${SMOKE_READY_SEC}s for $CONNECTOR RUNNING and the CDC topics"
 deadline=$(( $(date +%s) + SMOKE_READY_SEC ))
@@ -98,6 +119,11 @@ done
 # is_active/is_available=false so the simulator never places an order on the test rows between the statements.
 # Each statement autocommits, so Debezium sees three separate transactions per table (c, u, d).
 info "fixture: AC9 statements (insert -> update -> delete, self-cleaning)"
+# T0 anchors the "new events" checks: topics keep 7 days of events (including the fixture rows of earlier runs),
+# so a whole-topic count would PASS on old events even if capture stopped since then. Commit times (source.ts_ms)
+# come from Postgres on the same host clock, and every fixture commit happens after this line.
+T0_MS="${SMOKE_T0_MS:-$(( $(date +%s) * 1000 ))}"
+info "T0=$T0_MS (events from this run must have source.ts_ms >= T0)"
 if PSQL >"$TMP/fixture.out" 2>&1 <<'SQL'
 INSERT INTO customers (first_name,last_name,email,city,country,is_active,signup_ts) VALUES ('Cdc','Test','cdc-test@example.com','Testville','PL',false,now());
 UPDATE customers SET city='Testville-2' WHERE email='cdc-test@example.com';
@@ -213,14 +239,18 @@ else
     fail AC6 "bytes:$bytes_info | $ftypes"
 fi
 
-# AC7 + AC11 – orders: r/c/u/d all present, before images, purged rows were CANCELLED, p95 latency
+# AC7 + AC11 – orders: r/c/u/d all present, before images, purged rows were CANCELLED, p95 latency.
+# The whole-topic counts prove the history; c and u since T0 prove that capture is alive in this run (the purge d
+# is rare, ~2/min, so it is only required over the whole topic).
 ostat=$(CDCSTAT <"$TMP/orders.json")
+onew=$(SINCE "$TMP/orders.json" "$T0_MS")
 if [ -n "$ostat" ] && [ "$(statval "$ostat" r)" -gt 0 ] && [ "$(statval "$ostat" c)" -gt 0 ] \
    && [ "$(statval "$ostat" u)" -gt 0 ] && [ "$(statval "$ostat" d)" -gt 0 ] \
-   && [ "$(statval "$ostat" before_null_on_u_d)" = 0 ] && [ "$(statval "$ostat" d_not_cancelled)" = 0 ]; then
-    pass AC7 "orders: $ostat"
+   && [ "$(statval "$ostat" before_null_on_u_d)" = 0 ] && [ "$(statval "$ostat" d_not_cancelled)" = 0 ] \
+   && [ "$(sinceval "$onew" c)" -gt 0 ] && [ "$(sinceval "$onew" u)" -gt 0 ]; then
+    pass AC7 "orders: $ostat | since T0: c=$(sinceval "$onew" c) u=$(sinceval "$onew" u)"
 else
-    fail AC7 "orders: ${ostat:-<no events>}"
+    fail AC7 "orders: ${ostat:-<no events>} | since T0: c=$(sinceval "$onew" c) u=$(sinceval "$onew" u) (need > 0)"
 fi
 p95=$( [ -n "$ostat" ] && statval "$ostat" latency_p95_ms || echo None)
 if [ "$p95" != None ] && [ "$p95" -le 5000 ]; then
@@ -229,37 +259,44 @@ else
     fail AC11 "latency_p95_ms=$p95"
 fi
 
-# AC8 – master data: snapshot sizes and streamed updates
+# AC8 – master data: snapshot sizes and streamed updates. "Streamed updates" must include at least one u committed
+# in this run (the fixture UPDATE guarantees one per table when capture works).
 AVRO shop.public.customers 20 >"$TMP/customers.json"
 AVRO shop.public.products 20 >"$TMP/products.json"
 cstat=$(CDCSTAT <"$TMP/customers.json")
 pstat=$(CDCSTAT <"$TMP/products.json")
+cnew=$(SINCE "$TMP/customers.json" "$T0_MS")
+pnew=$(SINCE "$TMP/products.json" "$T0_MS")
 if [ -n "$cstat" ] && [ -n "$pstat" ] \
-   && [ "$(statval "$cstat" r)" -eq 60 ] && [ "$(statval "$cstat" u)" -gt 0 ] \
-   && [ "$(statval "$pstat" r)" -eq 40 ] && [ "$(statval "$pstat" u)" -gt 0 ] \
+   && [ "$(statval "$cstat" r)" -eq 60 ] && [ "$(sinceval "$cnew" u)" -gt 0 ] \
+   && [ "$(statval "$pstat" r)" -eq 40 ] && [ "$(sinceval "$pnew" u)" -gt 0 ] \
    && [ "$(statval "$cstat" before_null_on_u_d)" = 0 ] && [ "$(statval "$pstat" before_null_on_u_d)" = 0 ]; then
-    pass AC8 "customers: $cstat | products: $pstat"
+    pass AC8 "customers: $cstat u_since_T0=$(sinceval "$cnew" u) | products: $pstat u_since_T0=$(sinceval "$pnew" u)"
 else
-    fail AC8 "customers: ${cstat:-<no events>} | products: ${pstat:-<no events>}"
+    fail AC8 "customers: ${cstat:-<no events>} u_since_T0=$(sinceval "$cnew" u) | products: ${pstat:-<no events>} u_since_T0=$(sinceval "$pnew" u)"
 fi
 
-# AC9 (fixture result) – the last test-row events are c, u, d in this order; price before/after; row counts back
-c_ops=$(grep 'cdc-test@example.com' "$TMP/customers.json" | grep -o '"op":"[a-z]"' | tail -n 3 | tr -d '\n')
-p_ops=$(grep 'SKU-9999' "$TMP/products.json" | grep -o '"op":"[a-z]"' | tail -n 3 | tr -d '\n')
-p_u=$(grep 'SKU-9999' "$TMP/products.json" | grep '"op":"u"' | tail -n 1)
-price_ok=$(printf '%s' "$p_u" | python3 -c '
+# AC9 (fixture result) – the test-row events committed since T0 are exactly c, u, d in this order (older fixture
+# runs stay in the topic and must not count); price before/after on that u; row counts back to the seed.
+c_new=$(SINCE "$TMP/customers.json" "$T0_MS" 'cdc-test@example.com')
+p_new=$(SINCE "$TMP/products.json" "$T0_MS" 'SKU-9999')
+c_seq=$(sinceval "$c_new" seq); p_seq=$(sinceval "$p_new" seq)
+price_ok=$(python3 -c '
 import sys, json
 un = lambda v: next(iter(v.values())) if isinstance(v, dict) and len(v) == 1 else v
-try:
-    e = json.loads(sys.stdin.read()); print(un(e["before"])["unit_price"] == "1.23" and un(e["after"])["unit_price"] == "2.34")
-except Exception: print(False)')
+t0 = int(sys.argv[2]); ok = False
+for l in open(sys.argv[1]):
+    if not l.startswith("{") or "SKU-9999" not in l: continue
+    e = json.loads(l)
+    if e["op"] == "u" and un(e["source"]["ts_ms"]) >= t0:
+        ok = un(e["before"])["unit_price"] == "1.23" and un(e["after"])["unit_price"] == "2.34"
+print(ok)' "$TMP/products.json" "$T0_MS")
 counts=$(echo "SELECT (SELECT count(*) FROM customers),(SELECT count(*) FROM products)" | PSQL 2>&1)
-want='"op":"c""op":"u""op":"d"'
-if [ "$FIXTURE_OK" = 1 ] && [ "$c_ops" = "$want" ] && [ "$p_ops" = "$want" ] && [ "$price_ok" = True ] \
+if [ "$FIXTURE_OK" = 1 ] && [ "$c_seq" = cud ] && [ "$p_seq" = cud ] && [ "$price_ok" = True ] \
    && [ "$counts" = "60|40" ]; then
-    pass AC9 "customers ops=$c_ops products ops=$p_ops unit_price 1.23->2.34 counts=$counts"
+    pass AC9 "since T0: customers ops=$c_seq products ops=$p_seq unit_price 1.23->2.34 counts=$counts"
 else
-    fail AC9 "fixture_ok=$FIXTURE_OK customers ops=$c_ops products ops=$p_ops price_ok=$price_ok counts=$counts"
+    fail AC9 "fixture_ok=$FIXTURE_OK since T0: customers ops='$c_seq' products ops='$p_seq' (want 'cud') price_ok=$price_ok counts=$counts"
 fi
 
 # AC10 – first orders update has a full before image; only status and updated_ts differ
@@ -281,34 +318,53 @@ case "$ac10" in
     *)     fail AC10 "${ac10#FAIL }" ;;
 esac
 
-# AC22 – written out without helpers, as the spec requires: decoded c/u/d for every table, readable sample lines
+# AC22 – written out without helpers, as the spec requires: decoded c/u/d for every table, readable sample lines.
+# Anchored to T0 as well: customers/products need c, u, d since T0 (the fixture), orders c and u since T0.
+# LIVE (spec AC14 "M" check): the newest order in Postgres, read before the orders topic, must have its c event,
+# so a connector that is RUNNING but no longer emits is caught.
+live_m=$(echo "SELECT max(order_id) FROM orders" | PSQL 2>/dev/null)
 for t in $TABLES; do
+    # stderr kept in its own file: decode errors (wrong magic byte, unknown schema id) are printed there.
     $COMPOSE exec -T schema-registry timeout 40 kafka-avro-console-consumer \
         --bootstrap-server kafka:29092 --property schema.registry.url=http://localhost:8081 \
-        --property print.key=true --topic "shop.public.$t" --from-beginning 2>/dev/null >"$TMP/ac22-$t.txt"
+        --property print.key=true --topic "shop.public.$t" --from-beginning \
+        2>"$TMP/ac22-$t.err" >"$TMP/ac22-$t.txt"
     ops=$(grep -oE '"op":"[cud]"' "$TMP/ac22-$t.txt" | sort | uniq -c | tr -s ' ' | tr '\n' ' ')
+    new=$(SINCE "$TMP/ac22-$t.txt" "$T0_MS")
     sample=$(grep '"op":"u"' "$TMP/ac22-$t.txt" | head -n 1)
     case "$t" in
-        customers) pk=customer_id ;;
-        products)  pk=product_id ;;
-        orders)    pk=order_id ;;
+        customers) pk=customer_id; need_new="c u d" ;;
+        products)  pk=product_id;  need_new="c u d" ;;
+        orders)    pk=order_id;    need_new="c u" ;;
     esac
     ok=1
     for op in c d u; do
         printf '%s' "$ops" | grep -qE "[1-9][0-9]* \"op\":\"$op\"" || ok=0
+    done
+    for op in $need_new; do
+        [ "$(sinceval "$new" "$op")" -gt 0 ] || ok=0
     done
     printf '%s' "$sample" | grep -qE "^\{\"$pk\":[0-9]+\}" || ok=0                    # decoded key
     printf '%s' "$sample" | grep -q "\"before\":{\"shop.public.$t.Value\":{\"$pk\":" || ok=0  # named row fields
     if [ "$t" != customers ]; then
         printf '%s' "$sample" | grep -qE '"unit_price":"[0-9]+\.[0-9]{2}"' || ok=0     # decimals as strings
     fi
-    if grep -qE 'Unknown magic byte|Schema .* not found|SerializationException' "$TMP/ac22-$t.txt"; then ok=0; fi
+    decode_err=$(grep -m1 -E 'Unknown magic byte|Error deserializing|SerializationException|Schema .*not found' \
+        "$TMP/ac22-$t.err" | cut -c1-200)
+    [ -z "$decode_err" ] || ok=0
+    since_txt="since T0: c=$(sinceval "$new" c) u=$(sinceval "$new" u) d=$(sinceval "$new" d)"
     if [ "$ok" = 1 ]; then
-        pass AC22 "$t: $ops| sample: $(printf '%s' "$sample" | cut -c1-160)..."
+        pass AC22 "$t: $ops| $since_txt | sample: $(printf '%s' "$sample" | cut -c1-160)..."
     else
-        fail AC22 "$t: ops=[$ops] sample: $(printf '%s' "$sample" | cut -c1-300)"
+        fail AC22 "$t: ops=[$ops] $since_txt (need > 0: $need_new) decode_err=[$decode_err] sample: $(printf '%s' "$sample" | cut -c1-300)"
     fi
 done
+
+if [ -n "$live_m" ] && grep "^{\"order_id\":$live_m}" "$TMP/ac22-orders.txt" | grep -q '"op":"c"'; then
+    pass LIVE "newest order_id=$live_m in Postgres has its c event in shop.public.orders"
+else
+    fail LIVE "newest order_id=${live_m:-<none>} in Postgres has no c event in shop.public.orders (capture stalled?)"
+fi
 
 echo
 if [ "$FAILS" -eq 0 ]; then

@@ -101,6 +101,25 @@ cmd_restart() {
     done
 }
 
+# Canonical form of a flat JSON string map without jq: one "key":"value" pair per line, sorted, without "name"
+# (Connect adds it to GET .../config). Only valid while no value contains an escaped character – the caller
+# checks that and otherwise always PUTs.
+config_pairs() {
+    sed 's/"[[:space:]]*:[[:space:]]*"/":"/g' | grep -o '"[^"]*":"[^"]*"' | grep -v '^"name":' | sort
+}
+
+# 0 when the stored connector config already equals the file. Any doubt (connector missing, Connect not ready,
+# escapes in the JSON) returns 1, so the worst case is the old behaviour: an unneeded PUT.
+config_unchanged() {
+    http "$CONNECT_URL/connectors/$CONNECTOR_NAME/config"
+    [ "$HTTP_CODE" = 200 ] || return 1
+    case "$HTTP_BODY" in *\\*) return 1 ;; esac
+    grep -qF -e "\\" "$CONNECTOR_CONFIG" && return 1
+    _live=$(printf '%s' "$HTTP_BODY" | config_pairs)
+    _file=$(config_pairs <"$CONNECTOR_CONFIG")
+    [ -n "$_file" ] && [ "$_live" = "$_file" ]
+}
+
 cmd_register() {
     if [ ! -r "$CONNECTOR_CONFIG" ]; then
         log "ERROR: connector config $CONNECTOR_CONFIG not readable"
@@ -108,6 +127,14 @@ cmd_register() {
     fi
     deadline=$(( $(date +%s) + CDC_WAIT_SEC ))
     delay=2
+
+    # A PUT of an identical config still makes Connect reconfigure and restart the task (review nit 8). Every
+    # `docker compose up -d` re-runs connect-init, so skip it when nothing changed; the restart step still runs.
+    if config_unchanged; then
+        log "config of $CONNECTOR_NAME unchanged (GET HTTP 200, same properties as $CONNECTOR_CONFIG): PUT skipped"
+        cmd_restart
+        return
+    fi
 
     # PUT .../config is create-or-update: re-running never makes a second connector and keeps the stored offsets
     # and the slot, so there is no new snapshot (F9, AC18). --data-binary sends the file byte for byte: the
