@@ -100,7 +100,9 @@ Head of Data in the demo ("change a row in Postgres, see the event in Kafka").
 
 ### Expected event shape (illustration; the binding mapping comes from the data-modeler)
 
-Rendered as JSON by `kafka-avro-console-consumer` (AVRO unions are shown as `{"<type>": value}`):
+Rendered as JSON by `kafka-avro-console-consumer` (AVRO unions are shown as `{"<type>": value}`). **The example is
+abbreviated** (`"...": "..."` marks omitted fields, values are illustrative); the complete field list per table and
+for the envelope/`source` block is in the `## Data model` section, which is binding.
 
 ```json
 {"before": {"shop.public.orders.Value": {"order_id": 1238, "customer_id": 12, "product_id": 7, "quantity": 2,
@@ -109,8 +111,11 @@ Rendered as JSON by `kafka-avro-console-consumer` (AVRO unions are shown as `{"<
  "after":  {"shop.public.orders.Value": {"order_id": 1238, "...": "...", "status": "CANCELLED",
             "updated_ts": "2026-11-25T10:02:10.7Z"}},
  "source": {"version": "2.7.x.Final", "connector": "postgresql", "name": "shop", "ts_ms": 1795600930700,
-            "db": "shop", "schema": "public", "table": "orders", "txId": {"long": 1234}, "lsn": {"long": 26843512}, "...": "..."},
- "op": "u", "ts_ms": {"long": 1795600931020}, "transaction": null}
+            "ts_us": {"long": 1795600930700123}, "ts_ns": {"long": 1795600930700123000},
+            "snapshot": {"string": "false"}, "db": "shop", "sequence": {"string": "[\"26843400\",\"26843512\"]"},
+            "schema": "public", "table": "orders", "txId": {"long": 1234}, "lsn": {"long": 26843512}, "...": "..."},
+ "op": "u", "ts_ms": {"long": 1795600931020}, "ts_us": {"long": 1795600931020456},
+ "ts_ns": {"long": 1795600931020456000}, "transaction": null}
 ```
 
 ---
@@ -195,14 +200,289 @@ internal, raw, bronze-equivalent layer, and bronze must be a faithful copy). Mas
 
 ## Data model
 
-_Placeholder – to be filled in by `data-modeler` (stage 3 Design – model). Expected content:_
-- _topic, key and value contract per table (final topic / subject / connector / slot / publication names);_
-- _AVRO field types per column under the chosen `decimal.handling.mode`, nullability, logical types (confirm or
-  correct Task 1 M7);_
-- _envelope fields that bronze will keep and their target names (`cdc_op`, `cdc_source_ts`, `cdc_lsn`, `cdc_tx_id`, …);_
-- _tombstone handling, snapshot `op=r` handling, dedup / ordering rule for at-least-once delivery;_
-- _schema evolution rules for the subjects (confirm Task 1 M9 with the compatibility level);_
-- _issues for the analyst / decisions for the data-architect._
+| | |
+|---|---|
+| Author | `data-modeler` (stage 3 Design – model), 2026-11-25 |
+| Inputs | Blocks 1–5 and D1–D10 above; Task 1 `## Data model` (M2 physical model, M5.3 row-change table, M6 naming, M7 mapping, M9 evolution); ADR 0001 (§2 Postgres settings, §3.4 `RESET_DATA`, A2, A4, A6) |
+| Scope | **Binding** for Task 2: the Kafka event contract (names, key, value, types, op semantics, evolution). Bronze/silver are a **direction** only, refined by the Task 4/5 spec and ADR |
+| Marker | **→ ADR** = needs the data-architect's decision in ADR 0002 before build. Debezium/AVRO facts marked *(verify)* must be checked against the first registered schema during build (AC5/AC6) and corrected here if they differ |
+
+### E1. Logical model of the event stream
+
+The business entities stay `customer`, `product`, `order` (Task 1 M1). Task 2 adds one technical entity per source
+table: the **change event**.
+
+```
+ PG table public.<table> ──(pgoutput, slot)──► Debezium ──► topic shop.public.<table>
+   1 row change (committed)                                 1 message: key = PK, value = Envelope{before, after, source, op, ts_*}
+```
+
+| Item | Rule |
+|---|---|
+| Entity | `change_event` of `<table>` (one Kafka message) |
+| Grain | one message per committed row change (`c`/`u`/`d`), one per existing row in the initial snapshot (`r`). No tombstones (E6, recommendation B1) |
+| Identity of an event | logical: (`<table>`, key, `source.lsn`); physical: (topic, partition, offset). See E7 |
+| History rule | **append-only event log** in Kafka, delete policy, 7-day retention (D8). Kafka is the transport buffer; the permanent history is bronze (Task 5) |
+| Relationship | `orders` events reference `customers` / `products` by `customer_id` / `product_id` inside `after`/`before`. FKs are **not** enforced across topics (no cross-topic order, E7) |
+
+### E2. Object names (binding unless the ADR overrides with a reason)
+
+| Object | Name | Rule / why |
+|---|---|---|
+| Connector | `shop-postgres-cdc` | `<db>-<source system>-cdc`; Kafka-side names use `-` (Kafka convention) |
+| `topic.prefix` (= Debezium logical server name = `source.name`) | `shop` | = `POSTGRES_DB` default. **Fixed literal, not `${POSTGRES_DB}`**: changing the prefix renames every topic, subject and AVRO namespace (breaking for all consumers) |
+| CDC topics | `shop.public.customers`, `shop.public.products`, `shop.public.orders` | Debezium default `<prefix>.<schema>.<table>`. **No topic-routing SMT**, so the last segment is always the PG table name and maps 1:1 to `bronze/<table>` |
+| Schema Registry subjects | `shop.public.<table>-key`, `shop.public.<table>-value` | `TopicNameStrategy` (F5) |
+| AVRO record full names | key `shop.public.<table>.Key`; envelope `shop.public.<table>.Envelope`; row `shop.public.<table>.Value`; source `io.debezium.connector.postgresql.Source`; transaction block `event.block` *(verify)* | Debezium schema names = `<topic>.Key/Envelope/Value`; the AVRO converter splits them into namespace + name. The console renders a non-null `before`/`after` as `{"shop.public.<table>.Value": {…}}` |
+| Replication slot | `shop_cdc_slot` | PG object → `snake_case`, `<prefix>_cdc_<object>` (slot names allow only `[a-z0-9_]`) |
+| Publication | `shop_cdc_publication` | same pattern; not the Debezium default `dbz_publication`, so `pg_publication` shows whose it is |
+| Connect group / internal topics | group `shop-connect`; `_connect-configs`, `_connect-offsets`, `_connect-status` | leading `_` marks infrastructure topics, like `_schemas` |
+| Heartbeat topic (if enabled, N7) | `__debezium-heartbeat.shop` (+ subjects `__debezium-heartbeat.shop-key/-value`) | Debezium default `topic.heartbeat.prefix`; allowed by AC5 |
+| Columns / fields | exactly the PG column names (Task 1 M6, `snake_case`, `_id`, `_ts`, `is_`) | no renaming in Connect; `_at` is not used |
+| Technical CDC columns downstream | prefix `cdc_` (envelope / source), `kafka_` (Kafka coordinates), `ingest_` (Spark) | Task 1 M6, made concrete in E9 |
+
+### E3. Topic contract per table
+
+| Table | Topic | Key fields (AVRO `Key`) | Value row record (AVRO `Value`) fields, in PG ordinal order | Partitions | Retention / cleanup | Ops from the simulator | Ops from tests |
+|---|---|---|---|---|---|---|---|
+| `customers` | `shop.public.customers` | `customer_id: int` | 8 (E5.2) | 1 | 7 d / `delete` | `r`, `u` | `c`, `u`, `d` (AC9) |
+| `products` | `shop.public.products` | `product_id: int` | 9 (E5.3) | 1 | 7 d / `delete` | `r`, `u` | `c`, `u`, `d` (AC9) |
+| `orders` | `shop.public.orders` | `order_id: int` | 11 (E5.4) | 1 | 7 d / `delete` | `r`, `c`, `u`, `d` | – |
+
+Topic settings are part of the contract (not broker defaults), so they must be set explicitly: replication factor 1,
+partitions 1, `cleanup.policy=delete`, `retention.ms=604800000` (**→ ADR B9**: Connect `topic.creation.default.*` vs.
+broker auto-create).
+
+**Key schema** (example `orders`; the other two are identical in shape). The key is the PG **primary key**, not the
+replica identity: `REPLICA IDENTITY FULL` changes only `before`, never the key.
+
+```json
+{"type": "record", "name": "Key", "namespace": "shop.public.orders",
+ "fields": [{"name": "order_id", "type": "int"}],
+ "connect.name": "shop.public.orders.Key"}
+```
+
+### E4. Value schema (Debezium envelope, PostgreSQL connector 2.7)
+
+Envelope `shop.public.<table>.Envelope`. *(verify the exact field list against the registered schema; Debezium 2.6+
+added the `ts_us`/`ts_ns` fields)*
+
+| Field | AVRO type | Null | Meaning | Console rendering |
+|---|---|---|---|---|
+| `before` | `["null", Value]`, default `null` | yes | full old row (u, d); `null` for r, c | `null` or `{"shop.public.<t>.Value": {…}}` |
+| `after` | `["null", Value]`, default `null` | yes | full new row (r, c, u); `null` for d | same |
+| `source` | `io.debezium.connector.postgresql.Source` | **no** | provenance, see below | plain object |
+| `op` | `string` | **no** | `r` / `c` / `u` / `d` (E6) | `"u"` |
+| `ts_ms` | `["null","long"]` | yes | time Debezium processed the event (epoch ms) | `{"long": …}` |
+| `ts_us`, `ts_ns` | `["null","long"]` | yes | same in µs / ns | `{"long": …}` |
+| `transaction` | `["null", event.block]` | yes | `null` while `provide.transaction.metadata=false` (B6) | `null` |
+
+`source` record (only the fields the model relies on are binding; others are informative):
+
+| Field | AVRO type | Binding? | Meaning |
+|---|---|---|---|
+| `version`, `connector`, `name`, `db`, `schema`, `table` | `string` | `name`, `schema`, `table`: yes | `name` = `shop`; `schema` = `public`; `table` = PG table name (lineage check in bronze) |
+| `ts_ms` (`ts_us`, `ts_ns` optional) | `long` | **yes** | **commit time in PG** for streamed events; read time for snapshot `r` |
+| `snapshot` | `["null","string"]` (`io.debezium.data.Enum`: `true`, `first`, `first_in_data_collection`, `last_in_data_collection`, `last`, `false`, `incremental`), default `"false"` | **yes** | anything other than `false` ⇒ snapshot event |
+| `lsn` | `["null","long"]` | **yes** | WAL position of the change; for `r`: the snapshot's LSN (same for all `r` of one snapshot) *(verify)* |
+| `txId` | `["null","long"]` | **yes** | PG transaction id (32-bit xid widened to long; wraps around, so never unique on its own) |
+| `sequence` | `["null","string"]` | informative | JSON array `["<last commit lsn>","<lsn>"]` as strings; tie-breaker if ever needed |
+| `xmin` | `["null","long"]` | no | null (`xmin.fetch.interval.ms=0`) |
+
+### E5. Source-to-target mapping (PG column → AVRO in Kafka → Spark)
+
+#### E5.1 General type rules (connector settings assumed: `decimal.handling.mode=string` (D3), `time.precision.mode=adaptive` (B2), `binary.handling.mode=bytes`, default `schema.name.adjustment.mode`)
+
+| PG type | AVRO type in `Value` (Debezium semantic type) | Example (console) | Spark after `from_avro` (bronze) | Used here? |
+|---|---|---|---|---|
+| `INTEGER` (incl. identity `BY DEFAULT`) | `int` (no default: identity is not a column DEFAULT) | `1238` | `IntegerType` | all `*_id`, `quantity`, `stock_qty` |
+| `BIGINT` | `long` | `1238` | `LongType` | no (A4 range fallback only); `int → long` is a safe promotion (E8) |
+| `NUMERIC(p,s)` | `string` (plain decimal text, scale kept: `"19.90"`, never `"19.9"`, never exponent) *(verify scale padding on a `.x0` value)* | `"19.90"` | `StringType` → silver `cast(DecimalType(p,s))` | `unit_price`, `total_amount`, `weight_kg` |
+| `NUMERIC` without (p,s) | `string` in string mode (would be a `VariableScaleDecimal` struct in `precise`) | – | – | no (M3 always infers `(p,s)`) |
+| `BOOLEAN` | `boolean` | `false` | `BooleanType` | `is_*` |
+| `TEXT` | `string` | `"PAID"` | `StringType` | names, codes, status |
+| `TIMESTAMPTZ` | `string`, `io.debezium.time.ZonedTimestamp`, ISO-8601 in **UTC with `Z`**, **variable fraction length** (trailing zeros dropped: `…:40Z`, `…:40.5Z`, `…:40.123456Z`). **Not affected by `time.precision.mode`** | `"2026-11-25T10:01:40.5Z"` | `StringType` → silver `to_timestamp(col)` / `cast(… as timestamp)` **without a fixed pattern** (a pattern like `.SSSSSS` would fail on the shorter forms); session TZ UTC | all `*_ts` |
+| `TIMESTAMP` (without tz) | `adaptive`: `long`, `io.debezium.time.MicroTimestamp` (µs since epoch, wall clock taken as UTC); `connect` mode would give `long` + `timestamp-millis` and lose µs | – | `LongType` → `timestamp_micros(col)` | **no**; listed because the type rule must be known before a future CSV adds one |
+| `DATE` | `int`, `io.debezium.time.Date` (days since epoch) | – | `IntegerType` → `date_add('1970-01-01', col)` | no |
+| nullable column `T` | `["null", T]`, default `null` | `{"string":"Kraków"}` / `null` | nullable `T` | `customers.city` only |
+| NOT NULL column `T` | `T` (no union) | – | `T`, nullable=false inside the struct | all others |
+
+#### E5.2 `customers` → `shop.public.customers`
+
+| # | PG column | PG type | Null | Key | AVRO (in `Value`) | Bronze Spark (in `before`/`after` struct) | Silver Spark (Task 1 M2) | Transformation to silver |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `customer_id` | `INTEGER` identity | NOT NULL | PK (+ `Key`) | `int` | `IntegerType` | `IntegerType` | none |
+| 2 | `first_name` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | PII (masking in silver/gold, D7) |
+| 3 | `last_name` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | PII |
+| 4 | `email` | `TEXT` | NOT NULL | natural key (not enforced) | `string` | `StringType` | `StringType` | PII; optional `sha2(lower(email),256)` |
+| 5 | `city` | `TEXT` | **NULL** | | `["null","string"]` default `null` | `StringType` nullable | `StringType` nullable | none |
+| 6 | `country` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | `upper()` |
+| 7 | `is_active` | `BOOLEAN` | NOT NULL | | `boolean` | `BooleanType` | `BooleanType` | none |
+| 8 | `signup_ts` | `TIMESTAMPTZ` | NOT NULL | | `string` (ZonedTimestamp) | `StringType` | `TimestampType` | `to_timestamp` (UTC) |
+
+#### E5.3 `products` → `shop.public.products`
+
+| # | PG column | PG type | Null | Key | AVRO | Bronze Spark | Silver Spark | Transformation |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `product_id` | `INTEGER` identity | NOT NULL | PK (+ `Key`) | `int` | `IntegerType` | `IntegerType` | none |
+| 2 | `sku` | `TEXT` | NOT NULL | natural key | `string` | `StringType` | `StringType` | none |
+| 3 | `product_name` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | none |
+| 4 | `category` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | none |
+| 5 | `unit_price` | `NUMERIC(10,2)` | NOT NULL | | `string` | `StringType` | `DecimalType(10,2)` | `cast`; a value that does not cast = DQ failure, never silently null |
+| 6 | `weight_kg` | `NUMERIC(10,3)` | NOT NULL | | `string` | `StringType` | `DecimalType(10,3)` | `cast` |
+| 7 | `stock_qty` | `INTEGER` | NOT NULL | | `int` | `IntegerType` | `IntegerType` | none |
+| 8 | `is_available` | `BOOLEAN` | NOT NULL | | `boolean` | `BooleanType` | `BooleanType` | none |
+| 9 | `created_ts` | `TIMESTAMPTZ` | NOT NULL | | `string` (ZonedTimestamp) | `StringType` | `TimestampType` | `to_timestamp` |
+
+#### E5.4 `orders` → `shop.public.orders`
+
+| # | PG column | PG type | Null | Key | AVRO | Bronze Spark | Silver Spark | Transformation |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `order_id` | `INTEGER` identity | NOT NULL | PK (+ `Key`) | `int` | `IntegerType` | `IntegerType` | none |
+| 2 | `customer_id` | `INTEGER` | NOT NULL | FK → customers | `int` | `IntegerType` | `IntegerType` | none (no FK check at ingest, E7) |
+| 3 | `product_id` | `INTEGER` | NOT NULL | FK → products | `int` | `IntegerType` | `IntegerType` | none |
+| 4 | `quantity` | `INTEGER` | NOT NULL | | `int` | `IntegerType` | `IntegerType` | none |
+| 5 | `unit_price` | `NUMERIC(10,2)` | NOT NULL | | `string` | `StringType` | `DecimalType(10,2)` | `cast` |
+| 6 | `total_amount` | `NUMERIC(10,2)` | NOT NULL | | `string` | `StringType` | `DecimalType(10,2)` | `cast` |
+| 7 | `status` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | none |
+| 8 | `payment_method` | `TEXT` | NOT NULL | | `string` | `StringType` | `StringType` | none |
+| 9 | `is_gift` | `BOOLEAN` | NOT NULL | | `boolean` | `BooleanType` | `BooleanType` | none |
+| 10 | `order_ts` | `TIMESTAMPTZ` | NOT NULL | | `string` (ZonedTimestamp) | `StringType` | `TimestampType` | `to_timestamp` |
+| 11 | `updated_ts` | `TIMESTAMPTZ` | NOT NULL | | `string` (ZonedTimestamp) | `StringType` | `TimestampType` | `to_timestamp` |
+
+**Correction of Task 1 M7:** M7 left the decimal AVRO type open (`precise` → `bytes`+`decimal(10,2)` or `string`). With
+D3 it is now `string` for all three NUMERIC columns. All other M7 rows are confirmed.
+
+**Union fields a consumer must unwrap** (R10, complete list): `before`, `after`, `ts_ms`, `ts_us`, `ts_ns`,
+`transaction`, `source.snapshot`, `source.lsn`, `source.txId`, `source.sequence`, `source.ts_us`, `source.ts_ns`,
+`source.xmin`, and in the row record only `city` (`customers`). Every other row field is a plain value.
+
+### E6. Operation semantics
+
+`before`/`after` as delivered with `REPLICA IDENTITY FULL` (set on every simulator start, ADR 0001 §3.3, verified by AC10).
+
+| `op` | Trigger | `before` | `after` | `source.snapshot` | `source.ts_ms` | Changed columns (Task 1 M5.3) |
+|---|---|---|---|---|---|---|
+| `r` | initial snapshot (`snapshot.mode=initial`), once per row, first registration only | `null` | full row | `first` / `true` / `last` (≠ `false`) | snapshot read time, **not** the row's creation time | – |
+| `c` | INSERT (new order; seed reload after `RESET_DATA`; AC9 test rows) | `null` | full row | `false` | commit time | – |
+| `u` | UPDATE | **full old row** | full new row | `false` | commit time | orders: `status`, `updated_ts` only; customers: `city` **or** `is_active`; products: `unit_price` **or** (`stock_qty` + `is_available`) |
+| `d` | DELETE (orders purge; AC9 test rows) | **full old row** (orders: `status = CANCELLED`) | `null` | `false` | commit time | – |
+| tombstone | after each `d` only if `tombstones.on.delete=true` | – (value is `null`, no envelope) | – | – | – | **recommended off (B1)** |
+| `t` | TRUNCATE | – | – | – | – | not produced: simulator never truncates; keep Debezium default `skipped.operations=t` (B7) |
+| `m` | `pg_logical_emit_message` | – | – | – | – | not used |
+
+Rules derived from the table (consumers may rely on them; AC7/AC10 check them):
+- `op ∈ {r, c}` ⇒ `before` is null and `after` is not. `op = u` ⇒ both non-null. `op = d` ⇒ `after` is null and
+  `before` is not. Any other combination is a contract violation (DQ check in bronze → quarantine, not drop).
+- An UPDATE that changes the PK would arrive as `d` (old key) + `c` (new key); the simulator never changes a PK
+  (Task 1 M5.3), so this does not occur.
+- Large values: rows are < 200 bytes, so TOAST never applies and the placeholder `__debezium_unavailable_value` cannot
+  appear. Rule kept for the record: if it ever appears, the column must not overwrite silver.
+- `r` vs `c`: history before the first snapshot is only visible as state (`r`, D6). Downstream treats `r` like `c`
+  (upsert) and marks it with `cdc_is_snapshot = true` (E9).
+
+**Tombstones – recommendation `tombstones.on.delete=false` (→ ADR B1).** A tombstone only matters for log compaction,
+and the CDC topics use `delete` cleanup (D8), so it carries no information that the `d` event (with the full `before`)
+does not already have. Enabling it would add `null` values that every consumer (Task 3 Python consumer, Spark
+`from_avro`, the `CDCSTAT`/`REPLAY` helpers) must filter, and would land empty rows in bronze if forgotten. Same choice
+as the lecturer's lab. If the architect enables them, bronze must drop messages with a `null` value before decoding.
+
+### E7. Ordering, delivery and event identity
+
+| Topic | Rule |
+|---|---|
+| Order per key | Guaranteed: Debezium emits in WAL commit order, the key (PK) decides the partition, and Connect's source producer defaults (`acks=all`, ordering-safe retries) are **not** overridden (→ ADR B5). With 1 partition the whole table is totally ordered |
+| Partitioning caveat | The default partitioner hashes the **serialized** key, i.e. the Confluent wire bytes including the 4-byte schema id. A new key-schema version (e.g. PK `int → long`) would move the same PK to another partition. Harmless with 1 partition; a reason to keep 1 partition, and to repartition only together with a full downstream reset |
+| Order across tables | **Not guaranteed** (separate topics). An `orders` `c` may be consumed before the `customers` event it references. Silver must not reject or wait on FKs at ingest; joins happen in gold |
+| Transactions | Several messages can share `source.txId`. The simulator writes one row per transaction, except the seed (re)load: one transaction per table (60/40/120 `c` events with one `txId` each after a `RESET_DATA`). No consumer needs transaction boundaries (B6) |
+| Delivery | at-least-once (block 3). After a crash, events since the last committed Connect offset are re-sent with **identical** `source.lsn`/`txId`/content but **new** Kafka offsets |
+| Logical event id (dedup) | (`source.table`, key, `source.lsn`). Unique for streamed events (each row change has its own LSN) and for snapshot `r` events (one per key per snapshot). Not `txId` alone (shared, wraps around) and not the Kafka offset (differs for duplicates) |
+| "Latest per key" rule (direction for silver) | within one partition the Kafka **offset** is the authoritative order; `source.lsn` is the replay guard (ignore an event whose `lsn` ≤ the stored `cdc_lsn` for that key). With the simulator's single writer and one row per transaction, LSN order = commit order. *Caveat for Task 4:* `r` events carry the snapshot LSN; a streamed change of the same key committed right after the snapshot has a higher LSN, so the guard holds, but this must be tested there, not assumed |
+| After a `RESET_DATA` | WAL LSNs keep growing (same cluster), so the guard still works. **But** `DROP TABLE` emits **no** `d` events, and the identity sequences restart at the seed max, so keys 1121+ are re-issued for different business orders (Task 1 M4.3). Replaying the full topic therefore mixes two "generations" of keys and keeps stale keys (E8, issue I1) |
+| After `docker compose down -v` | WAL LSNs restart from a low value and topics are empty again: everything downstream (bronze/silver/gold + checkpoints) must be reset too (Task 1 block 3 rule) |
+
+### E8. Schema evolution (Schema Registry, compatibility `BACKWARD`, F12)
+
+Subjects are registered by the converter (`auto.register.schemas=true`, default). Registering a schema identical to an
+existing version returns the existing id and creates **no** new version.
+
+| Change | Effect on subjects | BACKWARD-safe? | Required action |
+|---|---|---|---|
+| `RESET_DATA` with **unchanged** CSVs | same schemas → same ids, no new versions | yes | none for Kafka; downstream reset rule (I1) |
+| `RESET_DATA` with a new **nullable** column (CSV column with an empty value) | `-value` v2 with `["null",T]` default `null` | yes | consumers ignore the new field until updated |
+| new **NOT NULL** column (fully populated CSV column, M3) or nullable → NOT NULL | required field without default | **no** – the converter's registration is rejected, the task goes `FAILED` | full CDC + downstream reset (delete subjects, topics, offsets; lake paths + checkpoints) |
+| drop a column | field removed | yes (formally) | downstream code that selects it breaks → treat as breaking |
+| reorder columns (CSV header order) | field order changes | yes (AVRO resolves by name) | note: the `REPLAY` helper assumes "first field = PK" |
+| `INTEGER → BIGINT` in a row or key | `int → long` | yes | key change moves partitions if > 1 (E7) |
+| `NUMERIC(10,2) → (12,2)` or scale change | invisible in AVRO (`string`) | AVRO yes, data **no** | downstream cast targets must change → treat as breaking |
+| change `decimal.handling.mode` (string ↔ precise) or `time.precision.mode` (affects TIMESTAMP/DATE only) | field type changes (`string` ↔ `bytes`) | **no** | forbidden without a full reset; both settings are part of this contract |
+| Debezium minor upgrade adds optional `source`/envelope fields | new optional fields | yes | none; pin the Debezium version anyway (N1) |
+| change `topic.prefix` / rename a table | new topics, new subjects, new namespaces | n/a (new contract) | full reset |
+
+Rule (unchanged from Task 1 M9): the only in-place evolution is "add a nullable column". Everything else goes together
+with a full downstream reset. Key subjects use the same `BACKWARD` level (global default, no per-subject override in
+Task 2).
+
+### E9. Forward-looking placement in the lake (direction for Task 4/5, not a design)
+
+| Layer | What it holds from this contract | Why |
+|---|---|---|
+| Kafka `shop.public.<table>` | the full envelope, 7 days | transport buffer, replay window for a lost bronze checkpoint |
+| `bronze/<table>` | one row per Kafka message (non-null value), **all** envelope information below, append-only | auditable raw copy: keeps `op`, `before` (status history, purged orders, Task 1 M8) |
+| `silver/<table>` | current row per PK, Task 1 M2 types (decimal/timestamp casts from E5), `d` applied | mirror of PG |
+| `gold/…` | unchanged from Task 1 M8 (star schema; `fact_orders` ignores `d`) | – |
+
+Bronze column mapping (names follow Task 1 M6; types are what `from_avro` yields):
+
+| Source (Kafka message) | Bronze column | Spark type | Kept in silver? |
+|---|---|---|---|
+| `op` | `cdc_op` | `StringType` not null | yes |
+| `before` | `before` (struct of the row, E5) | `StructType` nullable | no |
+| `after` | `after` (struct) | `StructType` nullable | flattened into the row columns |
+| `ts_ms` | `cdc_ts` (Debezium processing time) | `TimestampType` (from epoch ms) | no |
+| `source.ts_ms` | `cdc_source_ts` (commit time) | `TimestampType` | yes |
+| `source.lsn` | `cdc_lsn` | `LongType` | yes (replay guard) |
+| `source.txId` | `cdc_tx_id` | `LongType` | no |
+| `source.snapshot` | `cdc_is_snapshot` = `snapshot ≠ 'false'` (raw value may be kept as `cdc_snapshot`) | `BooleanType` | no |
+| `source.table` | `cdc_table` (lineage check: must equal the bronze path) | `StringType` | no |
+| key (decoded) | not stored separately (the PK is inside `before`/`after`) | – | – |
+| Kafka `topic`, `partition`, `offset`, `timestamp` | `kafka_topic`, `kafka_partition`, `kafka_offset`, `kafka_ts` | `StringType`, `IntegerType`, `LongType`, `TimestampType` | no |
+| value schema id (bytes 1–4 of the value) | `kafka_value_schema_id` | `IntegerType` | no – lets bronze tell schema generations apart (E8) |
+| Spark | `ingest_ts`, `ingest_date` (partition column) | `TimestampType`, `DateType` | no |
+
+### E10. Risks at model level
+
+| # | Risk | Mitigation |
+|---|---|---|
+| MR1 | `RESET_DATA` drops tables without `d` events and re-issues keys → a full-topic replay (AC12, bronze → silver) keeps stale keys and merges two business orders under one key | downstream reset rule (Task 1 block 3); for checks, replay only from the reset point (I1); bronze keeps `kafka_value_schema_id` + `cdc_source_ts` so a "generation" can be identified later |
+| MR2 | Silent type drift if `decimal.handling.mode` / `time.precision.mode` are left to defaults and a default changes in a Debezium upgrade | set both explicitly in the connector JSON (B2, D3) |
+| MR3 | ZonedTimestamp strings with variable fraction length parsed with a fixed pattern in Task 3/4 → nulls | rule in E5.1; Task 4 test with `…:40Z`, `…:40.5Z`, `…:40.123456Z` |
+| MR4 | More partitions later + key-schema change → per-key order broken | 1 partition; repartition only with full reset (E7) |
+| MR5 | PII (`first_name`, `last_name`, `email`, `city`) in both `before` and `after` of every `customers` event, kept 7 days | accepted (D7); loopback-only ports; masking in silver/gold |
+
+### Issues for the analyst (approved blocks not changed)
+
+| # | Severity | Where | Issue | Proposal |
+|---|---|---|---|---|
+| I1 | medium | AC12 vs AC16 (and the runbook) | After AC16 (`RESET_DATA`), `REPLAY` over the whole topic counts stale orders (ids issued before the reset that no longer exist, since `DROP TABLE` emits no `d`) and mixes re-issued keys, so AC12 fails if it runs after AC16 | State the order (AC12 before AC16), or make AC12 replay only events with `source.ts_ms` ≥ the reset timestamp (the seed reload arrives as `c` after that point, so the replay is complete). Add to the runbook: "after `RESET_DATA` the topics contain two key generations" |
+| I2 | low | F4, block 2 example, `CDCSTAT` | Debezium 2.7 also emits `ts_us`/`ts_ns` (envelope and `source`) and `source.snapshot`/`sequence`. Nothing breaks, but the example looks complete when it is not | Add "…" or a pointer to E4; no AC change |
+| I3 | info | AC6 | Expected rendering confirmed: `unit_price`/`weight_kg` → `"string"`, `stock_qty` → `"int"`, `is_available` → `"boolean"`, `created_ts` → `{"type":"string",…"io.debezium.time.ZonedTimestamp"…}` | none |
+| I4 | info | Block 4 naming suggestions | Slot/publication names fixed in E2 as `shop_cdc_slot` / `shop_cdc_publication` (instead of `debezium_shop` / `dbz_publication`) | none, unless the ADR overrides |
+
+### Decisions for the data-architect (→ ADR 0002)
+
+| # | Topic | Modeler recommendation |
+|---|---|---|
+| B1 | Tombstones | `tombstones.on.delete=false` (E6) |
+| B2 | `time.precision.mode` | `adaptive` (the default), set **explicitly**. It does not affect `TIMESTAMPTZ` (always ZonedTimestamp); it fixes the rule for any future `TIMESTAMP`/`DATE` column (µs kept). `connect` is rejected (loses µs) |
+| B3 | Names | as in E2 (connector, prefix, slot, publication, group, internal topics, heartbeat topic) |
+| B4 | Publication mode for `RESET_DATA` (F13) | model-neutral: whichever mode, `table.include.list=public.customers,public.products,public.orders` stays the filter for what reaches Kafka (F2); `all_tables` (`FOR ALL TABLES`) needs a superuser, which D4 provides |
+| B5 | Producer ordering | do not override Connect's source-producer ordering defaults; 1 partition per CDC topic (E7) |
+| B6 | Transaction metadata | `provide.transaction.metadata=false` (`transaction` stays `null`; no `shop.transaction` topic) |
+| B7 | Skipped operations | keep the default `skipped.operations=t` (no TRUNCATE events) |
+| B8 | Key/value converter | `io.confluent.connect.avro.AvroConverter` for **both** key and value, `TopicNameStrategy`, `auto.register.schemas=true`; global compatibility `BACKWARD` |
+| B9 | Topic settings | create the CDC topics with explicit RF 1, 1 partition, `cleanup.policy=delete`, `retention.ms=604800000` (e.g. Connect `topic.creation.default.*`), not relying on broker auto-create defaults |
+| B10 | Snapshot | `snapshot.mode=initial` (F3); a re-snapshot (slot loss, runbook) produces a new set of `r` events, and downstream treats them as upserts |
 
 ---
 
@@ -238,19 +518,36 @@ lat = sorted(un(e["ts_ms"]) - un(e["source"]["ts_ms"]) for e in ev if e["op"] !=
 p95 = lat[int(0.95 * (len(lat) - 1))] if lat else None
 print(dict(sorted(ops.items())), "before_null_on_u_d=%d" % nb, "d_not_cancelled=%d" % bad, "latency_p95_ms=%s" % p95)'; }
 
-# Replays a topic into current state per key: prints the row count and the status distribution (orders only).
+# Start of the current key generation in ms (I1): RESET_DATA drops the tables WITHOUT d events and re-issues the
+# same keys (order ids restart after 1120), so a full-topic replay would mix two generations. The seed reload
+# inserts customers first, so the latest r/c event of customer_id 1 marks the start of the current generation:
+# op=r (clean start, snapshot, one generation only) -> 0; op=c (reload after a RESET_DATA) -> its source.ts_ms.
+GEN_START() { AVRO shop.public.customers 20 | python3 -c '
+import sys, json
+un = lambda v: next(iter(v.values())) if isinstance(v, dict) and len(v) == 1 else v
+last = None
+for l in sys.stdin:
+    if not l.startswith("{"): continue
+    e = json.loads(l); a = un(e["after"])
+    if e["op"] in ("r", "c") and a and a["customer_id"] == 1: last = e
+print(0 if last is None or last["op"] == "r" else un(last["source"]["ts_ms"]))'; }
+
+# Replays a topic into current state per key, using only events with source.ts_ms >= $1 (default 0 = all):
+# prints the row count and the status distribution (orders only).
 REPLAY() { python3 -c '
 import sys, json, collections
 un = lambda v: next(iter(v.values())) if isinstance(v, dict) and len(v) == 1 else v
-state = {}
+since = int(sys.argv[1]); state = {}
 for l in sys.stdin:
     if not l.startswith("{"): continue
-    e = json.loads(l); a, b = un(e["after"]), un(e["before"]); row = a or b
+    e = json.loads(l)
+    if un(e["source"]["ts_ms"]) < since: continue
+    a, b = un(e["after"]), un(e["before"]); row = a or b
     k = next(iter(row.values()))          # first field = primary key (column order of the table)
     if e["op"] == "d": state.pop(k, None)
     else: state[k] = a
 st = collections.Counter(r["status"] for r in state.values() if "status" in r)
-print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))'; }
+print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))' "${1:-0}"; }
 ```
 
 ### Acceptance criteria
@@ -268,7 +565,7 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))'; }
 | AC9 | INSERT / UPDATE / DELETE of master data are captured (manual test; `is_active=false` / `is_available=false` so the simulator does not place an order on the test rows in between) | `PSQL <<'SQL'` with 6 statements (each autocommits): `INSERT INTO customers (first_name,last_name,email,city,country,is_active,signup_ts) VALUES ('Cdc','Test','cdc-test@example.com','Testville','PL',false,now());` `UPDATE customers SET city='Testville-2' WHERE email='cdc-test@example.com';` `DELETE FROM customers WHERE email='cdc-test@example.com';` `INSERT INTO products (sku,product_name,category,unit_price,weight_kg,stock_qty,is_available,created_ts) VALUES ('SKU-9999','CDC test','Toys',1.23,0.100,0,false,now());` `UPDATE products SET unit_price=2.34 WHERE sku='SKU-9999';` `DELETE FROM products WHERE sku='SKU-9999';` `SQL`, wait 10 s, then `AVRO shop.public.customers 20 \| grep cdc-test@example.com \| grep -o '"op":"[a-z]"'` and `AVRO shop.public.products 20 \| grep SKU-9999 \| grep -o '"op":"[a-z]"'` | customers: `"op":"c"`, `"op":"u"`, `"op":"d"` in this order; products: the same; the products `u` event shows `"unit_price":"1.23"` in `before` and `"2.34"` in `after`; afterwards `SELECT (SELECT count(*) FROM customers),(SELECT count(*) FROM products)` → `60\|40` (Task 1 AC7 still holds) |
 | AC10 | `REPLICA IDENTITY FULL` gives full before images on status changes | `AVRO shop.public.orders 30 \| grep '"op":"u"' \| head -1` | `before` holds all 11 order columns; `before.status` ≠ `after.status`; only `status` and `updated_ts` differ between `before` and `after` |
 | AC11 | Capture latency | after ≥ 2 min of normal-mode streaming: `AVRO shop.public.orders 30 \| CDCSTAT` | `latency_p95_ms` ≤ 5000 |
-| AC12 | Completeness: replaying Kafka gives the PG state (reconciliation) | `docker compose stop simulator`; wait 15 s; for each table `AVRO shop.public.<t> 20 \| REPLAY` and compare with `echo "SELECT count(*) FROM <t>" \| PSQL`; for orders also `echo "SELECT string_agg(status \|\| '=' \|\| n, '\|' ORDER BY status) FROM (SELECT status, count(*) n FROM orders GROUP BY 1) s" \| PSQL`; then `docker compose start simulator` | per table the REPLAY count equals the PG count (customers 60, products 40, orders = PG count); the orders status string is identical on both sides |
+| AC12 | Completeness: replaying Kafka (current key generation only) gives the PG state (reconciliation). Valid in any order relative to AC16, including after a `RESET_DATA` (I1) | `docker compose stop simulator`; wait 15 s; `S=$(GEN_START)`; for each table `AVRO shop.public.<t> 20 \| REPLAY "$S"` and compare with `echo "SELECT count(*) FROM <t>" \| PSQL`; for orders also `echo "SELECT string_agg(status \|\| '=' \|\| n, '\|' ORDER BY status) FROM (SELECT status, count(*) n FROM orders GROUP BY 1) s" \| PSQL`; then `docker compose start simulator` | `S` = `0` after a clean start, or the epoch-ms of the seed reload after a `RESET_DATA`; per table the REPLAY count equals the PG count (customers 60, products 40, orders = PG count); the orders status string is identical on both sides |
 | AC13 | Offsets survive a Connect restart: no loss, no re-snapshot | `R0=$(AVRO shop.public.orders 30 \| grep -c '"op":"r"')`; `A=$(echo "SELECT max(order_id) FROM orders" \| PSQL)`; `docker compose stop connect`; `sleep 60`; `B=$(echo "SELECT max(order_id) FROM orders" \| PSQL)`; `docker compose start connect`; wait for AC3 `RUNNING` + 30 s; `AVRO shop.public.orders 40 > /tmp/o.json`; `grep -c '"op":"r"' /tmp/o.json`; `for id in $(seq $((A+1)) $B); do grep '"op":"c"' /tmp/o.json \| grep -c "\"order_id\":$id,"; done \| sort \| uniq -c` | `B > A` (orders were inserted while Connect was down); `r` count equals `R0`; every id in `(A, B]` has exactly one `c` event (output: one line `<B-A> 1`), so none was lost or duplicated (ids purged in the meantime still have their `c`); same slot name in `pg_replication_slots` |
 | AC14 | Broker and Schema Registry restart: capture continues | `docker compose restart kafka schema-registry`; wait until healthy + 60 s; AC3; `M=$(echo "SELECT max(order_id) FROM orders" \| PSQL)`; `sleep 15`; `AVRO shop.public.orders 30 \| grep '"op":"c"' \| grep -c "\"order_id\":$M,"` | connector and task `RUNNING` within 2 min, through the restart strategy of F14 (automatic, or the one documented command – no hand-typed REST call); count `1`; topics and subjects unchanged (AC4, AC5) |
 | AC15 | Postgres restart: the connector recovers | `docker compose restart postgres`; wait 120 s; if the F14 strategy is a command, run it once; AC3; then the `M` check from AC14 | connector and task `RUNNING` with no hand-typed REST call; the newest order after the restart has its `c` event; `pg_replication_slots` still has exactly one slot; no new `r` events (no re-snapshot) |
@@ -305,8 +602,10 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))'; }
   automatic), list topics and subjects, read
   a topic with `kafka-avro-console-consumer`, re-register the connector, **full CDC reset** (`docker compose down -v`,
   or: delete the connector, drop the slot, delete the CDC topics + subjects + Connect offsets, re-register), recovery
-  after slot invalidation (`max_slot_wal_keep_size` exceeded), effect of `RESET_DATA` on Kafka (old events stay in the
-  topics).
+  after slot invalidation (`max_slot_wal_keep_size` exceeded), effect of `RESET_DATA` on Kafka: old events stay in the
+  topics, the drop emits **no** `d` events, and the reload re-issues the same keys (customers 1–60, products 1–40,
+  orders 1001–1120 and again 1121+), so the topics then hold **two generations of keys** (R13). Any replay or
+  reconciliation must start at the current generation (`GEN_START`, AC12) or follow a full reset (`down -v`).
 - **Alerts:** none (no monitoring stack). The human checks `docker compose ps`, the status endpoint and `make test`.
 
 ### Out of scope (Task 2)
@@ -334,6 +633,7 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))'; }
 | R10 | AVRO JSON rendering of unions (`{"string": …}`, `{"long": …}`) surprises the Task 3/4 consumers | wrong parsing | documented in block 2/3; the data-modeler's contract lists every union field |
 | R11 | Debezium 2.7 + PostgreSQL 16.16 + `pgoutput` compatibility, or a Kafka client mismatch between Connect and the broker | start-up errors | ADR verifies the support matrix in the official Debezium docs |
 | R12 | RAM: three JVMs added | laptop swaps, later Spark OOM | explicit heaps (N4) |
+| R13 | **Two generations of keys after `RESET_DATA`** (data-modeler I1): `DROP TABLE` emits no `d` events and the identity restarts at 1120, so the same keys (e.g. `order_id` 1121) mean different business rows before and after the reset | a full-topic replay mixes generations: wrong row counts (AC12 fails), and later silver/gold would resurrect or overwrite rows | AC12 replays from `GEN_START`; runbook item; the downstream reset rule of Task 1 block 3 stays mandatory for the lake (Tasks 4/5 must treat a reset as a new generation, see the Data model section) |
 
 ---
 
@@ -347,7 +647,7 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))'; }
 - [x] Source system exists and is CDC-ready (Task 1 release PASS: `wal_level=logical`, REPLICA IDENTITY FULL ×3)
 - [x] Nothing contradicts `docs/TASKS.md` or `CLAUDE.md` (AVRO + Schema Registry default, Debezium 2.7, dual listeners, pinned tags)
 - [x] Open questions answered by Head of Data (see "Decisions (Head of Data, 2026-11-25)")
-- [ ] `## Data model` section filled by data-modeler
+- [x] `## Data model` section filled by data-modeler (2026-11-25; E1–E10, 4 issues for the analyst, 10 decisions B1–B10 for the architect)
 - [ ] ADR 0002 for Task 2 decisions by data-architect
 
 ---
