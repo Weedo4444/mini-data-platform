@@ -6,9 +6,9 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 
 ## Status
 - [x] Task 1 – Python simulator → PostgreSQL
-- [x] Task 2 – Debezium CDC (Kafka + Schema Registry introduced here, completed in Task 3) –
+- [x] Task 2 – Debezium CDC (Kafka + Schema Registry introduced here) –
   [release report](docs/handovers/task-2-release.md)
-- [ ] Task 3 – Kafka + Schema Registry + consumer
+- [x] Task 3 – Kafka + Schema Registry + consumer – [release report](docs/handovers/task-3-release.md)
 - [ ] Task 4 – Spark Structured Streaming
 - [ ] Task 5 – MinIO + Delta Lake
 - [ ] Task 6 – Automation & reliability
@@ -49,6 +49,8 @@ Debezium connector `shop-postgres-cdc`. The `consumer` starts as soon as kafka +
 parallel with connect); it does not wait for the topics, its regex subscription picks them up when the connector's
 snapshot creates them (within ~15 s). Measured in the release test: connector `RUNNING` ~35 s after
 `down -v && up -d --build` on a warm build cache (the first build also downloads the images and 31 jars).
+Task 3 release: 6 services healthy, `connect-init` Exited (0) and the connector `RUNNING` 33 s after `down -v`; the consumer printed the
+snapshot of all 3 topics 38 s after `down -v`, with no manual step.
 Compose refuses to start if `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing (`required variable ... is missing`).
 
 **Check that it works**
@@ -259,6 +261,9 @@ set in `.env` (see `.env.example`), then `docker compose up -d consumer`.
   id <id>` → the schema was deleted from the registry. Neither is fixed by a restart.
 - `WARNING schema registry unreachable (…), retry in <s> s` → the registry is down or restarting; the consumer waits
   and continues by itself (`docker compose ps schema-registry`).
+- `WARNING kafka client error: … (<n> similar suppressed in the last 60 s)` → the broker is down or restarting.
+  librdkafka reconnects by itself; the consumer logs at most one such line per error code per minute, never ERROR,
+  and catches up when the broker is back (`docker compose ps kafka`, then `make groups` for the lag).
 - Exit code 2 with one line naming a variable → invalid or missing setting (e.g. a pattern without leading `^`);
   fix it and run again. A restart does not help.
 - Prints nothing after a clean start → the connector has not created the topics yet (`make cdc-status`,
