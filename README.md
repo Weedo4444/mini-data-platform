@@ -17,14 +17,16 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 _To be completed by the agents (diagram + description)._
 
 ## Deploy from scratch
-_Current scope: Task 1 (`postgres` + `simulator`) and Task 2 (`kafka`, `schema-registry`, `connect`, one-shot
-`connect-init`). Later tasks extend this section; the full version comes in Task 6._
+_Current scope: Task 1 (`postgres` + `simulator`), Task 2 (`kafka`, `schema-registry`, `connect`, one-shot
+`connect-init`) and Task 3 (`consumer`). Later tasks extend this section; the full version comes in Task 6._
 
 **Prerequisites**
 - Docker Engine with the Compose v2 plugin (`docker compose version`), `make` (optional), ~3 GB free RAM for
-  Tasks 1–2 (memory limits: kafka 1 GB, connect 1 GB, schema-registry 768 MB; the full stack later needs 6–8 GB).
+  Tasks 1–3 (memory limits: kafka 1 GB, connect 1 GB, schema-registry 768 MB, consumer 256 MB; the full stack later
+  needs 6–8 GB).
 - Internet access on the first build: `connect/Dockerfile` downloads 31 pinned jars (Confluent AVRO converter) from
-  `packages.confluent.io` and Maven Central and checks each SHA-256 from `connect/jars.lock`.
+  `packages.confluent.io` and Maven Central and checks each SHA-256 from `connect/jars.lock`; `consumer/Dockerfile`
+  installs two pinned wheels from PyPI (`confluent-kafka`, `fastavro`).
 - Your user can run Docker: on Fedora either add it to the `docker` group
   (`sudo usermod -aG docker $USER`, then log out and in) or prefix the commands with `sudo`.
 - Fedora / SELinux: the bind mount `./data` uses the shared label `:z` in `docker-compose.yml` (Docker relabels
@@ -43,7 +45,9 @@ docker compose ps               # every service "(healthy)"; connect-init "Exite
 ```
 Start order (enforced by healthchecks + `depends_on`): postgres → simulator; kafka → schema-registry → connect
 (healthy only after the AVRO converter is loaded) → connect-init (also waits for the simulator) registers the
-Debezium connector `shop-postgres-cdc`. Measured in the release test: connector `RUNNING` ~35 s after
+Debezium connector `shop-postgres-cdc`. The `consumer` starts as soon as kafka + schema-registry are healthy (in
+parallel with connect); it does not wait for the topics, its regex subscription picks them up when the connector's
+snapshot creates them (within ~15 s). Measured in the release test: connector `RUNNING` ~35 s after
 `down -v && up -d --build` on a warm build cache (the first build also downloads the images and 31 jars).
 Compose refuses to start if `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing (`required variable ... is missing`).
 
@@ -57,6 +61,7 @@ docker compose logs connect-init | tail -3         # "HTTP 201 (created)" (later
 make cdc-status                                    # connector + task RUNNING
 make topics                                        # shop.public.customers / products / orders, __debezium-heartbeat.shop, _connect-*, _schemas
 make subjects                                      # shop.public.<table>-key / -value (+ __debezium-heartbeat.shop-key / -value)
+make consumer-logs                                 # decoded CDC events, one line per event (Ctrl-C to leave)
 make test                                          # smoke test: PASS/FAIL per check, exit 0 only if all pass (waits SMOKE_MIN_STREAM_SEC, default 300 s)
 ```
 
@@ -89,6 +94,10 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 | Restart a FAILED connector / task | `make cdc-restart` |
 | (Re-)register the connector | `make cdc-register` (idempotent `PUT /connectors/shop-postgres-cdc/config`) |
 | Kafka topics / Schema Registry subjects | `make topics` / `make subjects` |
+| Watch decoded CDC events | `make consumer-logs` (`docker compose logs -f consumer`) |
+| Read all CDC topics once (pretty / json) | `make consume` / `make consume-json > /tmp/t3.jsonl` |
+| Consumer group offsets and lag | `make groups` (or `make groups GROUP=<id>`) |
+| Consumer unit tests (offline) | `make consumer-test` |
 | Smoke test | `make test` (`infra/smoke_test.sh`) |
 
 **Common problems**
@@ -118,11 +127,14 @@ Connect configs/offsets/status are in the topics `_connect-*`, schemas in `_sche
 `kafka_data`, so `down` keeps them and `down -v` deletes them. Logs: `docker compose logs -f connect`
 (also `kafka`, `schema-registry`, `connect-init`).
 
-**Read a topic** (decoded AVRO, from inside the Schema Registry container):
+**Read a topic.** Normally use the Python consumer (`make consume`, see Task 3 below). The Confluent console
+consumer runs as a one-shot container from the Schema Registry image, **not** with `exec` inside the running
+registry: a second JVM there shares the registry's 768 MB limit and pushed it to 682 MiB in the Task 2 release
+(ADR 0003 section 7). Hence the URL `schema-registry:8081`, not `localhost:8081`:
 ```bash
-docker compose exec schema-registry kafka-avro-console-consumer --bootstrap-server kafka:29092 \
-  --topic shop.public.orders --from-beginning --max-messages 5 \
-  --property schema.registry.url=http://localhost:8081 --property print.key=true
+docker compose run --rm --no-deps -T --entrypoint timeout schema-registry 60 kafka-avro-console-consumer \
+  --bootstrap-server kafka:29092 --topic shop.public.orders --from-beginning --max-messages 5 \
+  --property schema.registry.url=http://schema-registry:8081 --property print.key=true
 ```
 From the host, Kafka clients use `localhost:9092` (`KAFKA_HOST_PORT`); containers use `kafka:29092`.
 When you `exec` a Kafka CLI tool in the `kafka` container, pass `-e KAFKA_HEAP_OPTS=-Xmx128m` (as `make topics`
@@ -169,6 +181,86 @@ localhost:8083/connectors/shop-postgres-cdc`), then in `make psql`:
 CDC topics and subjects and the connector's offsets, then `make cdc-register` (new snapshot). The same steps
 recover from an **invalidated slot** (Connect down long enough for the slot to exceed
 `max_slot_wal_keep_size=1024MB`; the task fails with a slot error).
+
+### Read the CDC events (Task 3)
+Decisions: [ADR 0003](docs/adr/0003-task-3-kafka-schema-registry-consumer.md); output contract: `## Data model` in
+[docs/specs/task-3.md](docs/specs/task-3.md); code, env table and tests: [consumer/README.md](consumer/README.md).
+The consumer (`confluent-kafka` + `fastavro`, Python 3.11) strips the 5-byte Confluent header, fetches the writer
+schema by id from Schema Registry (cached), decodes key and value and prints one record per Kafka message.
+
+**Three ways to run it** (same image, `mini-data-platform-consumer`):
+
+| Mode | Command | Kafka / SR address | Offsets |
+|---|---|---|---|
+| (a) service, always on | `docker compose up -d` (part of the stack); watch with `make consumer-logs` | `kafka:29092`, `http://schema-registry:8081` | group `shop-cdc-printer`, committed after printing (at-least-once), resumes after a restart |
+| (b) on-demand, in the compose network | `make consume` / `make consume-json`, or `docker compose run --rm --no-deps -T -e … consumer` | same as (a) | no committed group (assign from the beginning); never moves the service's position |
+| (c) from the host (EXTERNAL listener) | see below | `localhost:9092`, `http://localhost:8081` | as (b) |
+
+```bash
+# (b) with your own settings, e.g. only orders, json, stop after 20 records:
+docker compose run --rm --no-deps -T -e CONSUMER_OUTPUT=json -e CONSUMER_FROM_BEGINNING=true \
+  -e CONSUMER_MAX_MESSAGES=20 -e 'CONSUMER_TOPIC_PATTERN=^shop\.public\.orders$' consumer
+# (c) host network: proves the host listener; host ports from .env (defaults 9092 / 8081).
+docker run --rm --network host -e KAFKA_BOOTSTRAP_SERVERS=localhost:9092 -e SCHEMA_REGISTRY_URL=http://localhost:8081 \
+  -e CONSUMER_FROM_BEGINNING=true -e CONSUMER_EXIT_AT_END=true mini-data-platform-consumer
+```
+(c) needs the image built once (`make up` or `docker compose build consumer`); with another project name
+(`-p test`) take the image name from `docker compose config --images`. A native run on the host needs Python 3.11
+(`consumer/README.md`); the Fedora host Python 3.15 has no wheels for the pinned libraries, so use the image.
+
+**Settings** (env, all optional except the two addresses which compose sets): `CONSUMER_OUTPUT` `pretty`|`json`,
+`CONSUMER_FROM_BEGINNING`, `CONSUMER_EXIT_AT_END`, `CONSUMER_MAX_MESSAGES`, `CONSUMER_MAX_SECONDS` (0 = no limit),
+`CONSUMER_TOPIC_PATTERN` (regex starting with `^`, default `^shop\.public\..+`), `CONSUMER_GROUP_ID`,
+`CONSUMER_AUTO_OFFSET_RESET`, `CONSUMER_ON_ERROR` `skip`|`fail`, `CONSUMER_MASK_PII`, `LOG_LEVEL`. For the service,
+the run-mode variables (`FROM_BEGINNING`, `EXIT_AT_END`, `MAX_*`, `ON_ERROR`) are fixed in `docker-compose.yml` on
+purpose (a one-shot setting plus `restart: unless-stopped` would re-print everything in a loop); the others can be
+set in `.env` (see `.env.example`), then `docker compose up -d consumer`.
+
+**How to read the output.** Records go to **stdout**, logs and the final summary to **stderr**
+(`make consume-json > out.jsonl` keeps only records).
+- `pretty` (default): one line per event,
+  `<topic>[<partition>]@<offset> sid=<value schema id> <LABEL> key={…} commit=<time> | <payload>`. Labels:
+  `SNAPSHOT` (initial snapshot), `INSERT`, `UPDATE` (only changed columns as `col: old -> new`), `DELETE` (full
+  `before`), `TOMBSTONE` (`(no value)`; the CDC connector sends none, `tombstones.on.delete=false`), `RECORD` (plain AVRO, not a Debezium envelope).
+  Decimals and timestamps are printed exactly as Debezium sent them (`"19.90"`, `"2026-11-25T10:01:40.5Z"`).
+- `json`: one compact UTF-8 object per line with `topic`, `partition`, `offset`, key, schema ids, `op`, full
+  `before`/`after`, `source`, timestamps and `consumed_ts_ms` (field list: spec K3).
+- stderr ends with `summary consumed=<n> printed=<n> errors=<n> tombstones=<n> key_warnings=<n> per_topic=…`.
+
+**Consumer runbook**
+- Status: `docker compose ps consumer` → `(healthy)`. The healthcheck only checks that the poll loop is alive
+  (heartbeat file); a Kafka or Schema Registry outage is a wait with WARNING retry lines, not unhealthy.
+- Lag: `make groups` → `LAG` per topic of group `shop-cdc-printer` should be ≤ a few messages.
+- **Replay the service from the beginning:**
+  ```bash
+  docker compose stop consumer
+  docker compose exec -T -e KAFKA_HEAP_OPTS=-Xmx128m kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+    --bootstrap-server kafka:29092 --group shop-cdc-printer --reset-offsets --to-earliest --all-topics --execute
+  docker compose start consumer
+  ```
+  (the reset is refused while the service is running: the group must be empty).
+- PII: `CONSUMER_MASK_PII=true` in `.env`, then `docker compose up -d consumer` → `first_name`, `last_name`,
+  `email` appear as `***<8 hex>`. The service log is rotated (json-file, 10 MB × 3), so at most ~30 MB of it exist.
+- Logs: `make consumer-logs`; the container log file is removed with the container (`down`).
+
+**Troubleshooting**
+- `ERROR decode error topic=… offset=… part=value reason=magic byte <n> != 0` → a message that is not in the
+  Confluent AVRO format (e.g. written by a plain console producer) was skipped; the consumer goes on. `unknown schema
+  id <id>` → the schema was deleted from the registry. Neither is fixed by a restart.
+- `WARNING schema registry unreachable (…), retry in <s> s` → the registry is down or restarting; the consumer waits
+  and continues by itself (`docker compose ps schema-registry`).
+- Exit code 2 with one line naming a variable → invalid or missing setting (e.g. a pattern without leading `^`);
+  fix it and run again. A restart does not help.
+- Prints nothing after a clean start → the connector has not created the topics yet (`make cdc-status`,
+  `make topics`); the consumer picks them up within ~15 s once they exist, no restart needed.
+- Service printed everything again → its group offsets were lost: `down -v`, or the service was stopped longer than
+  the broker's 7-day group offset retention. Harmless for a printer.
+- After `RESET_DATA=true` the topics hold two generations of the same keys (see "`RESET_DATA` and Kafka"), so a
+  from-beginning read shows both.
+- Host run (c) fails with `Connection refused` / `Failed to resolve 'kafka:29092'` → use `--network host` and the
+  `localhost` addresses with the host ports from `.env`; `kafka:29092` only works inside the compose network.
+- Consumer `OOMKilled` (`docker inspect -f '{{.State.OOMKilled}}' $(docker compose ps -q consumer)`) → not expected
+  (prefetch is capped at 16 MB, limit 256 MB); report it with `docker stats` output.
 
 ## Reading data from MinIO
 _To be completed in Task 5._

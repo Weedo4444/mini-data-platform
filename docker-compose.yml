@@ -1,9 +1,11 @@
 # Mini Data Platform – Docker Compose stack.
 # Task 1: postgres (CDC-ready source DB) + simulator (Python business process).
 # Task 2: kafka (KRaft) + schema-registry + connect (Debezium + Confluent AVRO) + connect-init (registration).
+# Task 3: consumer (Python AVRO consumer that prints the decoded CDC events; no new Kafka/SR settings).
 # Later tasks add spark, minio and their init jobs on the same network.
 # Decisions: docs/adr/0001-task-1-source-db-and-simulator.md (section 2 = postgres, 3.7 = simulator),
-#            docs/adr/0002-task-2-cdc-debezium-kafka-avro.md (sections 1-8 = the Task 2 services).
+#            docs/adr/0002-task-2-cdc-debezium-kafka-avro.md (sections 1-8 = the Task 2 services),
+#            docs/adr/0003-task-3-kafka-schema-registry-consumer.md (section 5 = consumer, section 7 = SR headroom).
 # No `version:` key on purpose: it is obsolete in Compose v2 and only produces a warning.
 
 name: mini-data-platform
@@ -161,7 +163,8 @@ services:
       SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: "1"
       # Explicit although it is the default: the compatibility rule is part of the contract (F12, B8).
       SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: backward
-      # Also applies to kafka-avro-console-consumer JVMs started with `exec` here; mem_limit covers SR + one of them.
+      # Java test tools (kafka-avro-console-*) run as one-shot `docker compose run --rm --no-deps schema-registry`
+      # containers, never `exec` here (ADR 0003 section 7, F10), so this limit only has to fit the registry itself.
       SCHEMA_REGISTRY_HEAP_OPTS: -Xms256m -Xmx256m
     ports:
       - "127.0.0.1:${SCHEMA_REGISTRY_HOST_PORT:-8081}:8081"
@@ -249,6 +252,55 @@ services:
     # Overrides the anchor: a finished one-shot (exit 0) must stay exited; a transient failure is retried 3 times
     # on top of the script's own retry loop.
     restart: "on-failure:3"
+
+  consumer:
+    <<: *service-defaults
+    # Task 3 (ADR 0003 section 5): long-running printer of the decoded CDC events, group `shop-cdc-printer`.
+    # On-demand reads use `docker compose run --rm --no-deps consumer` with env overrides (see Makefile `consume`).
+    build:
+      context: ./consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      # Not connect / connect-init: the regex subscription picks the CDC topics up when they appear (F11).
+      schema-registry:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      # Run-mode variables are fixed for the long-running service, so a value in .env can never turn it into a
+      # one-shot (EXIT_AT_END=true + restart policy = endless re-print loop). `compose run -e` still overrides them.
+      CONSUMER_FROM_BEGINNING: "false"
+      CONSUMER_EXIT_AT_END: "false"
+      CONSUMER_MAX_MESSAGES: "0"
+      CONSUMER_MAX_SECONDS: "0"
+      # `fail` + restart policy would crash-loop on one poison message.
+      CONSUMER_ON_ERROR: skip
+      # Presentation / identity: overridable from the shell or .env; empty = code default.
+      CONSUMER_OUTPUT: ${CONSUMER_OUTPUT:-}
+      CONSUMER_MASK_PII: ${CONSUMER_MASK_PII:-}
+      CONSUMER_TOPIC_PATTERN: ${CONSUMER_TOPIC_PATTERN:-}
+      CONSUMER_GROUP_ID: ${CONSUMER_GROUP_ID:-}
+      CONSUMER_AUTO_OFFSET_RESET: ${CONSUMER_AUTO_OFFSET_RESET:-}
+      LOG_LEVEL: ${LOG_LEVEL:-}
+    # No ports, no volumes: offsets live in __consumer_offsets, the schema cache in memory.
+    mem_limit: 256m
+    healthcheck:
+      # Heartbeat touched by the poll loop and the SR backoff loop (<= 5 s): an SR/broker outage is a wait, not
+      # unhealthy; only a really stuck loop (no touch for 30 s) is.
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/tmp/heartbeat')<30 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # Python stops within ~1 s (one poll timeout) and commits; 15 s is the safety margin before SIGKILL.
+    stop_grace_period: 15s
+    # Explicit rotation (F15, AC21): the pretty output is chatty and holds PII, so keep at most 30 MB per container.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 networks:
   # No fixed `name:`: compose prefixes it with the project name, so a second stack
