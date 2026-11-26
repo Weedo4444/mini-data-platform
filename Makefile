@@ -6,7 +6,8 @@ SVC ?=
 GROUP ?= shop-cdc-printer
 
 .PHONY: up down reset clean-start logs ps psql cdc-register cdc-restart cdc-status topics subjects test \
-        consume consume-json consumer-logs groups consumer-test test-ac14
+        consume consume-json consumer-logs groups consumer-test test-ac14 \
+        spark-logs spark-test spark-sql spark-reset test-ac13
 
 up: ## build and start the stack in the background
 	$(COMPOSE) up -d --build
@@ -84,6 +85,51 @@ consumer-test: ## consumer unit tests (unittest, offline) inside the consumer im
 # failure); the shop.* topics are never touched.
 test-ac14: ## Task 3 AC14: schema evolution, tombstone and a non-AVRO message on a scratch topic (cleans up after itself)
 	COMPOSE="$(COMPOSE)" bash infra/t3_ac14.sh
+
+# --- Task 4: Spark Structured Streaming (ADR 0004 sections 4-9) ---------------------------------------------------
+# One-shot work (tests, SQL, reset) always runs in a throwaway `compose run` container of the spark image, never
+# `exec` in the running job: a second JVM there would share the job's 2 GB limit (R12, Task 3 F10 lesson).
+# --no-deps: never starts or recreates other services. -T: no TTY, output can be piped.
+
+spark-logs: ## follow the Spark job (progress lines, quarantine/tombstone WARNINGs, console order flow)
+	$(COMPOSE) logs -f spark
+
+# AC14: offline unit tests in the Spark image (local SparkSession, no broker, no SR). Run from WORKDIR /opt/spark-app.
+# 512m: the tests need far less than the job's 1g and may run next to it.
+spark-test: ## Spark unit tests (unittest, offline) inside the spark image
+	$(COMPOSE) run --rm --no-deps -T -e SPARK_DRIVER_MEMORY=512m --entrypoint python3 spark -m unittest discover -s tests -t . -v
+
+# The spec's SQL helper as a target. Q is read from the ENVIRONMENT ("$$Q"), not pasted into the recipe as $(Q): a
+# query holds backticks (parquet.`/data/lake/...`), which the recipe shell would run as command substitution.
+# Variables given on the make command line are exported to the recipe, so both forms work:
+#   make spark-sql Q='SELECT count(*) FROM parquet.`/data/lake/changes/orders`'
+#   Q='SELECT ...' make spark-sql
+# Without Q: interactive spark-sql shell (needs a TTY, so no -T). Results go to stdout; stderr is kept (unlike the
+# spec's SQL() helper, which drops it) because spark/conf/log4j2.properties silences the Hive/Derby start-up noise,
+# so stderr only shows real errors such as [PATH_NOT_FOUND]. A failing query exits non-zero.
+SPARK_SQL_ARGS = --master 'local[1]' --driver-memory 512m --conf spark.ui.enabled=false \
+                 --conf spark.sql.session.timeZone=UTC
+spark-sql: ## one-shot Spark SQL on the Task 4 output: make spark-sql Q='SELECT ... FROM parquet.`/data/lake/changes/orders`'
+	@if [ -n "$$Q" ]; then \
+		$(COMPOSE) run --rm --no-deps -T --entrypoint /opt/spark/bin/spark-sql spark $(SPARK_SQL_ARGS) -S -e "$$Q"; \
+	else \
+		$(COMPOSE) run --rm --no-deps --entrypoint /opt/spark/bin/spark-sql spark $(SPARK_SQL_ARGS); \
+	fi
+
+# Output and checkpoints of ALL Task 4 queries are reset together (ADR 0004 section 4): the order-flow queries read
+# the files of changes/orders, so a partial reset would leave their source logs pointing at deleted files.
+# Needed after any change of output schema/format, window/watermark or shuffle partitions, after an upstream E8
+# column add on Parquet, or when Kafka was wiped but the checkpoints were kept (failOnDataLoss error).
+# The job then re-reads every topic from `earliest` (Kafka keeps 7 days).
+spark-reset: ## stop the Spark job, delete ALL its outputs + checkpoints (spark_data volume content), start it again
+	$(COMPOSE) stop spark
+	$(COMPOSE) run --rm --no-deps -T --entrypoint sh spark -c 'rm -rf /data/lake /data/checkpoints /data/t4test'
+	$(COMPOSE) up -d spark
+
+# Not part of `make test`, like test-ac14: creates and deletes the scratch topic t4test.public.orders, its subject and
+# /data/t4test (cleanup also on failure); the shop.* topics and the service's output are never touched.
+test-ac13: ## Task 4 AC13: schema evolution + bad message + tombstone through the Spark job on a scratch topic
+	COMPOSE="$(COMPOSE)" bash infra/t4_ac13.sh
 
 test: ## smoke test of the running stack (PASS/FAIL per check, exit 0 only if all pass)
 	COMPOSE="$(COMPOSE)" bash infra/smoke_test.sh
