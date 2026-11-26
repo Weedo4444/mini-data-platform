@@ -78,3 +78,31 @@ I read every changed file. I compared the compose service with ADR §5 and the c
 service, two on-demand reads (pretty and masked), one SIGTERM test and one unreachable-broker test (throwaway
 containers, `--rm` or removed). Afterwards `kafka-consumer-groups --list` showed only `shop-cdc-printer`. I did not
 read `.env`, did not run `make test`, `t3_ac14.sh` or `down`, and did not restart any service.
+
+## Re-review round 2 (diff `352998e..632d284`), 2026-11-26
+
+### Verdict: **APPROVE** (0 blocking, 1 nit)
+
+| Round 1 item | Status | Evidence |
+|---|---|---|
+| B1 ERROR flood on broker outage | **FIXED** | `consumer/app.py`: `LibrdkafkaLog` sends every librdkafka log line to DEBUG only. `error_cb` is now the only WARNING path, rate-limited by `RepeatLimiter` (1 per error code per 60 s, with a suppressed count on the next line). A fatal error sets the flag and the loop logs one ERROR and exits 1. Per-message errors use the same limiter. My probe with the same throwaway container (`kafka:29999`, 8 s, group `t3rev-noconnect2`, never created): **ERROR=0, WARNING=2** (connection refused + "1/1 brokers are down"), round 1 had 156/157. With `LOG_LEVEL=DEBUG`, 78 `DEBUG FAIL` lines in 4 s, so the raw lines are still available. 3 new unit tests |
+| N1 fail-mode commit wording | FIXED | F8 and K7 in the spec, the `consumer/README.md` env table and the code comment now say: printed records are committed, the failing message is not |
+| N2 Makefile target for AC14 | FIXED | `make test-ac14` (+ root README runbook row) |
+| N3 `SMOKE_T3_LATENCY_SEC` in README | FIXED | root README "`make test` knobs" paragraph, also explains the `T3-` prefix |
+| N4 T3-AC11 group left after interrupt | FIXED | named run container `LAT_RUN`; the EXIT trap stops it first (graceful commit and leave), then `delete_group` (10 retries, "never existed" counts as deleted). The order is right: deleting first would be undone by the final commit |
+| N5 sampler child orphaned | FIXED | `stop_sampler`: STOP → `pkill -P` → TERM → CONT → wait |
+| N6 envelope null vs omitted | FIXED | comment in `processor.py:_add_envelope` |
+| N7 HTTPError not closed | FIXED | `exc.close()` |
+| Extra: console consumer `enable.auto.commit=false` | OK | `--consumer-property` is a valid ConsoleConsumer option. Without commits the random `console-consumer-*` group has no offsets and disappears once it is empty. The read logic is unchanged |
+
+Checks: `docker compose config -q` OK; `make consumer-test` **48 tests OK**; the image files match HEAD; `kafka-consumer-groups
+--list` after my probes shows only `shop-cdc-printer`; the throwaway containers were `--rm`.
+
+**Nit (devops-engineer, optional):** the root README Troubleshooting lists `WARNING schema registry unreachable`,
+but not the new `WARNING kafka client error: … (<n> similar suppressed in the last 60 s)` line. It is documented
+in `consumer/README.md` only. Add one bullet: "broker down or restarting; librdkafka reconnects by itself; at most
+one line per error code per minute; ERROR is never used for this".
+
+**Release note:** the running `consumer` service container still runs the round 1 image (container image
+`8be85214…` ≠ built `3f91c22d…`). The release clean start (`down -v && up -d --build`) picks up the fix. AC22
+followed by T3-AC6 should be run there to prove B1 end to end.
