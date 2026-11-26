@@ -195,9 +195,310 @@ ADR 0002 §10). The consumer only reads; it needs no credentials and opens no po
 
 ## Data model
 
-*Placeholder – to be filled by `data-modeler` (stage 3 Design – model): binding json output contract, pretty format
-rules, op labels, tombstone/error record shapes, mapping envelope field → output field, and any issues for the
-analyst.*
+| | |
+|---|---|
+| Author | `data-modeler` (stage 3 Design – model), 2026-11-26 |
+| Inputs | Blocks 1–5, Q1–Q9 (approved defaults); Task 2 `## Data model` E1–E10 (binding event contract); ADR 0002 (§5 connector properties, B1/B6/B8 rulings); Task 1 M6 naming |
+| Scope | **Binding** for Task 3: the consumer's json record (K3–K5), the pretty line (K6), stderr lines the ACs grep (K7), type rendering (K8), evolution behaviour (K9), replay rule (K10). Nothing is persisted, so no PG tables, no lake objects; K11 maps the record to the Task 4 bronze columns as a **direction** |
+| Marker | **→ ADR** = needs the data-architect's decision in ADR 0003. *(verify)* = Debezium/client fact to check against the live stack during build and correct here if it differs |
+
+### K1. Logical model
+
+No new business entity. The consumer adds one technical entity: the **decoded message** = one Kafka message of a
+matched topic, decoded through Schema Registry and rendered as one output record.
+
+```
+ topic shop.public.<t> ──poll──► [5-byte header → schema id → writer schema (SR, cached) → AVRO decode → unwrap unions]
+   1 Kafka message                 ──► 1 output record: json line (stdout) | pretty line (stdout)
+                                   ──► or 1 ERROR line (stderr, value not decodable, message skipped)
+```
+
+| Item | Rule |
+|---|---|
+| Entity | `decoded_message` (one per Kafka message on a topic matching `CONSUMER_TOPIC_PATTERN`) |
+| Grain | exactly one stdout record per message, **except** a message whose value cannot be decoded: no stdout record, one stderr ERROR line (K7), counted in `errors`. No filtering by op, no aggregation |
+| Physical id | (`topic`, `partition`, `offset`) – unique per message; printed on every record |
+| Logical id (dedup later) | (`source.table`, `key`, `source.lsn`) – Task 2 E7; only for `value_format = debezium` |
+| History rule | **none in the consumer** (stateless printer: output goes to stdout / container logs, bounded by log rotation). History stays in Kafka (7 d, Task 2 E1) and later in bronze (append-only). In-process state = schema cache by id + last value schema id per topic (for the K7 change line) |
+| Order of records | per partition = offset order (the consumer prints in poll order and never reorders). Across topics: interleaved, no order (Task 2 E7). All CDC topics have 1 partition, so file order = offset order per topic |
+| Duplicates | possible only in the long-running group mode after a consumer crash (at-least-once, F9); visible as a repeated (`topic`, `partition`, `offset`). The on-demand mode (no group) never prints duplicates |
+
+### K2. Naming in the output
+
+| Rule | Applied as |
+|---|---|
+| Envelope, row and `source` fields | **verbatim** Debezium/PG names (`op`, `before`, `after`, `source`, `ts_ms`, `ts_us`, `ts_ns`, `transaction`, `source.txId` …). The consumer renames nothing inside the value, so the json shows the Kafka contract as it is. Renaming to `cdc_*` happens in bronze (K11) |
+| Kafka coordinates | `topic`, `partition`, `offset` (Kafka client vocabulary; required by the approved helpers `JSTAT`/`JREPLAY`). The message timestamp is `kafka_ts_ms` (prefix needed because `ts_ms` is already the envelope field) |
+| Consumer-added fields | `snake_case`; `<part>_schema_id` for Schema Registry ids; `<part>_format` for "how this part was decoded"; `consumed_ts_ms` for the consumer's wall clock |
+| Time suffixes | `_ts_ms` / `_ts_us` / `_ts_ns` = epoch number (long) in that unit; `_ts` = a typed timestamp (bronze/silver only). `_at` is not used |
+
+### K3. Json record – binding field list and order
+
+One JSON object per line on stdout, field order **exactly** as listed (Python insertion order, `sort_keys` off). Three
+record shapes share the same leading and trailing fields; `value_format` and `tombstone` tell them apart.
+
+| # | Field | JSON type | Null? | Present in shape | Source | Spark type if read as json (direction) | Notes |
+|---|---|---|---|---|---|---|---|
+| 1 | `topic` | string | no | all | Kafka message topic | `StringType` | |
+| 2 | `partition` | integer | no | all | Kafka message partition | `IntegerType` | |
+| 3 | `offset` | integer | no | all | Kafka message offset | `LongType` | |
+| 4 | `kafka_ts_ms` | integer | no | all | Kafka message timestamp (epoch ms; CreateTime set by the Connect producer) | `LongType` | not the commit time; see `source.ts_ms` |
+| 5 | `headers` | array of objects | no (`[]` when none) | all | Kafka message headers, in wire order (keys may repeat) | `ArrayType(Struct(key String, value String, format String))` | element: `{"key": <str>, "value": <str or null>, "format": "utf8" \| "hex" \| null}` (raw-bytes rule K8.3). Expected `[]` for our connector (verified 2026-11-26, ADR 0003 §10: `headers()` is `None` → `[]`); Debezium adds `__debezium.oldkey`/`newkey` only on a PK change, which never happens (Task 2 E6) |
+| 6 | `key_format` | string | yes | all | how the key was decoded | `StringType` | `"avro"` (Confluent AVRO), `"raw_utf8"`, `"raw_hex"` (key not Confluent AVRO, F8 WARNING), `null` (key is null) |
+| 7 | `key_schema_id` | integer | yes | all | key bytes 1–4 (big-endian) | `IntegerType` | `null` unless `key_format = "avro"` |
+| 8 | `key` | object \| string \| null | yes | all | decoded key | `StructType` (avro) | avro: object of the key record, fields in writer order (CDC: `{"order_id": 1238}`); raw: the UTF-8 text or lowercase hex string; `null` for a null key |
+| 9 | `value_format` | string | yes | all | how the value was decoded | `StringType` | `"debezium"` = value is a Debezium envelope (K4.1), `"avro"` = any other AVRO value (scratch topic, heartbeat if a pattern override includes it), `null` = tombstone |
+| 10 | `value_schema_id` | integer | yes | all | value bytes 1–4 (big-endian) | `IntegerType` | `null` only for a tombstone |
+| 11 | `tombstone` | boolean | no | all | value is `null` | `BooleanType` | `false` on every non-tombstone record (always present, so `e.get("tombstone")` and `e["tombstone"]` both work) |
+| 12 | `op` | string | no | `debezium` | envelope `op` | `StringType` | `r` / `c` / `u` / `d` (Task 2 E6); any other value is printed as received |
+| 13 | `before` | object \| null | yes | `debezium` | envelope `before` (union unwrapped) | `StructType` of the row | full row, fields in writer order = PG column order (Task 2 E5.2–E5.4) |
+| 14 | `after` | object \| null | yes | `debezium` | envelope `after` (union unwrapped) | `StructType` of the row | same |
+| 15 | `source` | object | no | `debezium` | envelope `source` | `StructType` | **all** fields of the writer schema, writer order, unions unwrapped (Task 2 E4: `version`, `connector`, `name`, `ts_ms`, `snapshot`, `db`, `sequence`, `ts_us`, `ts_ns`, `schema`, `table`, `txId`, `lsn`, `xmin`; order verified 2026-11-26, ADR 0003 §10) |
+| 16 | `ts_ms` | integer \| null | yes | `debezium` | envelope `ts_ms` | `LongType` | Debezium processing time |
+| 17 | `ts_us` | integer \| null | yes | `debezium`, if in writer schema | envelope `ts_us` | `LongType` | omitted (not `null`) when the writer schema has no such field |
+| 18 | `ts_ns` | integer \| null | yes | `debezium`, if in writer schema | envelope `ts_ns` | `LongType` | same |
+| 19 | `transaction` | object \| null | yes | `debezium` | envelope `transaction` | `StructType` | always `null` (B6, `provide.transaction.metadata=false`) |
+| 20 | *other envelope fields* | as K8 | – | `debezium`, if in writer schema | any envelope field not in 12–19 (future Debezium versions) | – | appended in writer order, so nothing is ever dropped |
+| 12' | `value` | object (or any K8 type) | no | `avro` | the whole decoded value | depends on schema | e.g. `{"id": 3, "note": "x"}` on `t3test.events` |
+| last | `consumed_ts_ms` | integer | no | all | consumer wall clock (epoch ms) taken just before the record is written | `LongType` | used for latency (AC11): host and container share one kernel clock |
+
+Shapes (abbreviated):
+
+```json
+{"topic":"shop.public.orders","partition":0,"offset":5123,"kafka_ts_ms":1795687330800,"headers":[],"key_format":"avro","key_schema_id":1,"key":{"order_id":1238},"value_format":"debezium","value_schema_id":3,"tombstone":false,"op":"u","before":{…},"after":{…},"source":{…},"ts_ms":1795687331020,"ts_us":1795687331020123,"ts_ns":1795687331020123000,"transaction":null,"consumed_ts_ms":1795687331090}
+{"topic":"t3test.events","partition":0,"offset":2,"kafka_ts_ms":1795690000000,"headers":[],"key_format":null,"key_schema_id":null,"key":null,"value_format":"avro","value_schema_id":12,"tombstone":false,"value":{"id":3,"note":"x"},"consumed_ts_ms":1795690000050}
+{"topic":"t3test.events","partition":0,"offset":4,"kafka_ts_ms":1795690000100,"headers":[],"key_format":"raw_utf8","key_schema_id":null,"key":"k1","value_format":null,"value_schema_id":null,"tombstone":true,"consumed_ts_ms":1795690000150}
+```
+
+Serialization rules (binding, the AC helpers depend on them):
+- Compact separators `,` and `:` (no spaces) – AC9 greps `'"topic":"shop.public.products"'`.
+- UTF-8 output, non-ASCII **not** escaped (`"Kraków"`, not `"Kraków"`); control characters escaped by the JSON
+  encoder, so one record is always one line.
+- No `NaN`/`Infinity` literals (invalid JSON): rendered as strings (K8, not in use).
+- stdout carries only these lines in json mode (F5); everything else goes to stderr.
+
+### K4. Mapping: Kafka message → json record
+
+#### K4.1 Envelope detection
+
+`value_format = "debezium"` when the writer schema of the value is an AVRO `record` whose field names include all of
+`before`, `after`, `source`, `op`. The rule uses field names, not the record name, so it does not depend on
+`topic.prefix` or the namespace. Everything else that decodes is `"avro"`. The 3 CDC topics are always `debezium`.
+
+#### K4.2 Source-to-target mapping
+
+| Source (Kafka message / Confluent / Debezium) | Decoding step | Json field | Pretty element (K6) |
+|---|---|---|---|
+| topic, partition, offset | – | `topic`, `partition`, `offset` | prefix `<topic>[<partition>]@<offset>` |
+| message timestamp | – | `kafka_ts_ms` | `kafka_ts=` only when there is no `source.ts_ms` (tombstone, `avro`) |
+| headers | raw-bytes rule K8.3 | `headers` | not shown |
+| key bytes 0 | must be `0x00`, else key is raw (F8 WARNING) | `key_format` | – |
+| key bytes 1–4 | big-endian unsigned int | `key_schema_id` | – |
+| key bytes 5… | AVRO binary, writer schema = SR `GET /schemas/ids/<id>` (cached per id) | `key` | `key={…}` |
+| value = `null` | – | `tombstone: true`, `value_format: null`, `value_schema_id: null`, fields 12–20 absent | label `TOMBSTONE` |
+| value byte 0 / length < 5 / unknown id / AVRO error | – | **no record** | **no line**; stderr ERROR (K7) |
+| value bytes 1–4 | big-endian unsigned int | `value_schema_id` | `sid=<id>` |
+| value bytes 5… | AVRO binary with the writer schema; unions unwrapped (K8.1) | K4.1 decides `debezium` (fields 12–20) or `avro` (`value`) | – |
+| envelope `op` | – | `op` | label (K6.1) |
+| envelope `before` / `after` (`["null", Value]`) | unwrap union; row record → object in writer order; `customers.city` unwrapped | `before` / `after` | per op (K6.2) |
+| envelope `source` | record → object, all fields, inner unions unwrapped (`lsn`, `txId`, `snapshot`, `sequence`, `ts_us`, `ts_ns`, `xmin`) | `source` | `commit=` from `source.ts_ms` |
+| envelope `ts_ms` / `ts_us` / `ts_ns` (`["null","long"]`) | unwrap | `ts_ms` / `ts_us` / `ts_ns` | not shown |
+| envelope `transaction` | unwrap (`null`) | `transaction` | not shown |
+| – (consumer clock) | – | `consumed_ts_ms` | not shown |
+| `CONSUMER_MASK_PII=true` | K5 | masked values in `key`/`before`/`after`/`value` | same masked values |
+
+### K5. PII masking (`CONSUMER_MASK_PII=true`, Q5 option a)
+
+| Item | Rule |
+|---|---|
+| Fields | any **top-level** field named `first_name`, `last_name` or `email` inside `before`, `after` (and `value` for `avro` records), on any topic. `city` and keys are not masked (Q5 lists only the three) |
+| Masked value | `"***"` + first 8 lowercase hex chars of `HMAC-SHA256(k, value)`, e.g. `"***3fa9c01b"`; `null` stays `null` |
+| Key `k` | random, generated at process start, never logged or stored → no new secret. Same input gives the same mask **within one run**, so a `u` diff still shows whether `email` changed; masks differ between runs, so they cannot be joined across runs |
+| Default | off (raw values, consistent with Task 2 D7) |
+| Logs | stderr lines never contain row values in either mode (K7), so masking is only needed on stdout |
+
+### K6. Pretty format – binding rules
+
+#### K6.1 Line layout and op labels
+
+```
+<topic>[<partition>]@<offset> sid=<value_schema_id|-> <LABEL> key=<key> <time> | <payload>
+```
+
+- `<LABEL>` is left-aligned and padded to 8 characters, followed by one space (`UPDATE   key=…`, `SNAPSHOT key=…`);
+  `TOMBSTONE` (9 characters) is followed by one space. AC10 greps `" <LABEL> "`.
+
+| Record | Label | `<time>` | `<payload>` |
+|---|---|---|---|
+| `op = r` | `SNAPSHOT` | `commit=<source.ts_ms>` (for `r` this is the snapshot read time, Task 2 E6) | `after={…}` |
+| `op = c` | `INSERT` | `commit=<source.ts_ms>` | `after={…}` |
+| `op = u` | `UPDATE` | `commit=<source.ts_ms>` | changed columns, K6.2 |
+| `op = d` | `DELETE` | `commit=<source.ts_ms>` | `before={…}` |
+| any other `op` (`t`, `m`, unknown) | `OP:<op>` | `commit=<source.ts_ms>` | `before={…} after={…}` |
+| tombstone | `TOMBSTONE` | `kafka_ts=<kafka_ts_ms>` | `(no value)` |
+| `value_format = avro` | `RECORD` | `kafka_ts=<kafka_ts_ms>` | `value={…}` |
+
+Times in `<time>` are epoch ms rendered as ISO-8601 UTC with exactly 3 fraction digits: `2026-11-26T10:02:10.700Z`
+(we generate this string, so a fixed form is fine; MR3 is about parsing Debezium's strings, which are never
+re-formatted).
+
+#### K6.2 Payload rules
+
+| Rule | Detail |
+|---|---|
+| Row / record rendering | `{name: value, name: value}`: field names unquoted, `: ` and `, ` separators, writer order, **no truncation** (the `...` in the block 2 example is illustration only) |
+| `u` changed columns | for each field of `after` in writer order: if `before[f] != after[f]` (comparison of the decoded values as received – strings compared as strings, so `"19.90"` vs `"21.50"` is a change, no numeric parsing) print `f: <old> -> <new>`; join with `, `. Orders normally show `status` and `updated_ts` (Task 2 E6). If no field differs (an `UPDATE` that sets the same values still produces `u` under `REPLICA IDENTITY FULL`): `(no column changed)` |
+| Op/image mismatch | if `before`/`after` do not match the Task 2 E6 invariant for the op (e.g. `u` with `before = null`), print `before=… after=…` in full instead of the normal payload, so nothing is hidden. Json is unchanged (it always carries both); `JSTAT` counts the violation |
+| `key=` | avro: `{order_id: 1238}`; raw key: `raw:"k1"` (UTF-8) or `hex:6b31ff`; null key: `null` |
+| Scalars | `null` for null; `true`/`false`; numbers as digits; strings **unquoted and verbatim** (`PAID`, `19.90`, `2026-11-25T10:01:40.5Z`), except the empty string → `""` and the string `null` → `"null"` (so they cannot be read as null); newline, tab, CR and other control characters escaped (`\n`, `\t`, `\r`, `\uXXXX`), so one record = one line |
+| Nested records / arrays / maps | `{…}` / `[a, b]` with the same rules (not in use in rows) |
+| Masking | K5 applies before rendering |
+
+AC22 greps `order_id: <M>[,}]` – satisfied by both `key={order_id: M}` and `after={order_id: M, …}`.
+
+### K7. Stderr lines the acceptance criteria rely on (binding wording)
+
+Python `logging` format: `<ISO time> <LEVEL> <message>`. Never any row value or raw payload (PII, K5).
+
+| Event | Level | Message (binding parts in `code`) |
+|---|---|---|
+| value not decodable | ERROR | `decode error topic=<t> partition=<p> offset=<o> part=value reason=<reason>`; `<reason>` ∈ `magic byte <n> != 0`, `message too short (<n> bytes)`, `unknown schema id <id>`, `avro decode error (<exception class>)`. With `CONSUMER_ON_ERROR=fail` the same line, then exit 1 without commit |
+| key not decodable (value printed) | WARNING | `decode error topic=<t> partition=<p> offset=<o> part=key reason=<reason> – key printed raw` |
+| new value schema id on a topic | INFO | `schema change on <topic>: value schema id <old> -> <new>` (F7). Logged only when a previous id exists for that topic in this process and differs; the first id seen per topic logs nothing; tombstones and errors do not update the last id. Same rule with `key schema id` for keys |
+| exit (normal, stop condition, signal) | INFO | `summary consumed=<n> printed=<n> errors=<n> tombstones=<n> key_warnings=<n> per_topic=<topic>:<n>,…` – `consumed` = all messages read, `printed` = records on stdout (`consumed - errors`) |
+| Schema Registry unreachable | WARNING | retry line with backoff; not an `errors` count (F8) |
+
+### K8. AVRO → JSON / pretty type mapping
+
+#### K8.1 Types used by the CDC contract (Task 2 E4/E5, connector settings ADR 0002 §5)
+
+| AVRO type (Debezium semantic type) | Where | Json | Pretty | Rule |
+|---|---|---|---|---|
+| `int` | all `*_id`, `quantity`, `stock_qty`; `t3test` `id` | number | `1238` | |
+| `long` | `ts_ms`/`ts_us`/`ts_ns`, `source.ts_*`, `source.lsn`, `source.txId`, `source.xmin` | number (exact Python int, no float) | `26843512` | |
+| `boolean` | `is_*` | `true`/`false` | `true`/`false` | |
+| `string` | names, codes, `status`, `source.*` texts | string | verbatim | |
+| `string` (`decimal.handling.mode=string`, D3) | `unit_price`, `total_amount` (`NUMERIC(10,2)`), `weight_kg` (`NUMERIC(10,3)`) | **string, verbatim** (`"19.90"`, `"0.350"`) | `19.90` | never converted to float, never re-scaled (AC8 `bad_decimals`) |
+| `string` (`io.debezium.time.ZonedTimestamp`) | all `*_ts` (`TIMESTAMPTZ`) | **string, verbatim**, variable fraction (`"…:40Z"`, `"…:40.5Z"`, `"…:40.123456Z"`) | verbatim | never parsed or re-formatted by the consumer (MR3) |
+| `string` (`io.debezium.data.Enum`) | `source.snapshot` | string (`"true"`, `"first"`, `"last"`, `"false"`, …) | verbatim | |
+| `string` (JSON text) | `source.sequence` | string (`"[\"…\",\"…\"]"`), **not** parsed into an array | verbatim | |
+| `["null", T]` union | `before`, `after`, `ts_*`, `transaction`, `source.{snapshot,lsn,txId,sequence,ts_us,ts_ns,xmin}`, `customers.city` (complete list Task 2 E5) | plain `null` or plain `T` – **never** `{"long": …}` or `{"shop.public.<t>.Value": {…}}` | `null` / value | AC8 `union_wrapped = 0`. The decoder must not tag unions with branch/record names **→ ADR KA1** |
+| `record` | key, `Value` row, `Source`, `Envelope` | object, writer field order | `{…}` | the record name is not shown |
+
+Debezium semantic types are identified only by `connect.name`/`connect.parameters` in the schema. **The consumer
+never interprets `connect.name`**: it prints the AVRO primitive as received (so a future `MicroTimestamp` stays a
+`long`, a Debezium `Date` stays an `int`, a `Json` stays a string). Interpreting them is Task 4 silver's job (Task 2 E5).
+
+#### K8.2 AVRO types and logical types not used today (rule fixed so that a future column does not change the record shape by accident)
+
+| AVRO type | Json / pretty | Note |
+|---|---|---|
+| `float`, `double` | number; `NaN`/`±Infinity` → strings `"NaN"`, `"Infinity"`, `"-Infinity"` | |
+| `bytes`, `fixed` (`binary.handling.mode=bytes`) | lowercase hex string | same rule as raw keys (K8.3) |
+| `enum` | symbol string | Debezium does not emit AVRO enums with default settings |
+| `array`, `map` | array / object | |
+| union with several non-null branches | the branch value, unwrapped | branch name is lost; acceptable for a printer, not for bronze |
+| logical `decimal` (`precise` mode, or `VariableScaleDecimal`) | plain decimal string with full scale, no exponent (`"19.90"`) | `VariableScaleDecimal` is a record `{scale, value}` and would print as an object (AC8 would flag it) – both forbidden by Task 2 E8 without a full reset |
+| logical `date` | `"YYYY-MM-DD"` | appears only with `time.precision.mode=connect` |
+| logical `time-millis` / `time-micros` | `"HH:MM:SS.fff"` / `"HH:MM:SS.ffffff"` | same |
+| logical `timestamp-millis` / `timestamp-micros` (and `local-*`) | ISO-8601, 3 / 6 fraction digits, `Z` for UTC (no `Z` for `local-*`) | same |
+| logical `uuid` | canonical string | |
+
+AVRO logical types are rendered as above whatever Python object the library returns (custom JSON default) **→ ADR KA2**.
+
+#### K8.3 Raw bytes (keys that are not Confluent AVRO, header values)
+
+UTF-8 text if the bytes decode as strict UTF-8 (`format`/`key_format` = `utf8`/`raw_utf8`), otherwise lowercase hex
+without prefix (`hex`/`raw_hex`). A `null` header value → `"value": null, "format": null`.
+
+### K9. Schema evolution in the output
+
+| Topic | Rule |
+|---|---|
+| No reader schema | every message is decoded with **its own writer schema** (by id). The output is never projected to the latest schema and missing fields are **not** back-filled with defaults: a record shows exactly the fields its writer schema had. Tools reading the json must treat a missing field as "not in that schema version" |
+| CDC topics | Task 2 E8 unchanged: the only in-place change is "add a nullable column" → new `-value` version, new `value_schema_id`; the new field appears in `before`/`after` at its writer position (end for `ALTER TABLE ADD COLUMN`; CSV position after a `RESET_DATA`), older records lack it. One INFO change line per topic (K7). Everything else = full reset (not a consumer concern) |
+| Scratch topic `t3test.events` (AC14) | subject `t3test.events-value` (`TopicNameStrategy`), global `BACKWARD`; produced without a key → no `-key` subject. v1 `{"type":"record","name":"Evt","fields":[{"name":"id","type":"int"}]}` → id A. v2 adds `{"name":"note","type":["null","string"],"default":null}` → BACKWARD-compatible, id B ≠ A. Expected json: offsets 0–1 `value_format:"avro"`, `value_schema_id:A`, `value:{"id":…}` (no `note`); offset 2 `value_schema_id:B`, `value:{"id":…,"note":…}`; offset 3 no record (ERROR `magic byte 110 != 0` – `n` of `not-avro`); offset 4 tombstone with `key_format:"raw_utf8"`, `key:"k1"`. One INFO `schema change on t3test.events: value schema id A -> B` |
+| Safe on the scratch subject (accepted by SR, decoded by the consumer) | add a field **with** default; delete a field; promote `int → long`/`float`/`double`, `string ↔ bytes` |
+| Rejected by SR (`BACKWARD`) | add a field without default; rename a field; narrow a type; change the record into a primitive (AC5 checks `"string"` → `is_compatible:false`) |
+| Schema ids | global in SR and deduplicated: an identical schema text gets the existing id. After the AC14 cleanup (soft + permanent delete) a re-run may get new ids. **Tests compare A ≠ B, never hard-coded ids** |
+| Consumer cache | per schema id for the life of the process; an id is never re-fetched (ids are immutable in SR). A permanently deleted id that is still in Kafka gives `unknown schema id` on a fresh process (ERROR, skip) – only possible on the scratch topic, which is deleted first |
+
+### K10. Replay rule used by AC9 (current state per key from json records)
+
+`JREPLAY` reconstructs the PostgreSQL table from the json lines of one CDC topic. Binding rule (also the reference
+behaviour for the Task 4 silver MERGE, minus the LSN guard):
+
+1. **Input:** the json lines of one topic, in file order (= offset order, 1 partition, K1). Records of other topics
+   are ignored.
+2. **Filter:** `tombstone = false` and `source.ts_ms ≥ GEN_START` (current key generation, Task 2 R13/I1; `GEN_START`
+   = 0 after a clean start, else `source.ts_ms` of the reload's `c` event for `customer_id` 1 – helper `JGEN_START`).
+3. **Key:** the tuple of the `key` object's values in field order (writer order of the key schema; json object order
+   is preserved by `json.loads`). Single-column PK today.
+4. **Apply in order:** `r`, `c`, `u` → `state[key] = after` (full row image, replaces, never merges); `d` →
+   `state.pop(key)`. Last record per key wins **by offset order**, not by `source.ts_ms`/`lsn`.
+5. **Result:** `len(state)` = PG row count; `Counter(after.status)` = orders status mix.
+
+Why it is correct: every `r`/`c`/`u` carries the full row (`REPLICA IDENTITY FULL`), so no merge is needed; Debezium
+re-sends after a crash replay a suffix in commit order, so the last record per key is still the newest; the on-demand
+run has no group and prints no duplicates. Not handled (and not needed): tombstones (none in CDC, B1), `t`/`m` ops
+(not produced, B7).
+
+### K11. Compatibility with Task 4 bronze (direction; Task 2 E9)
+
+The json record keeps everything bronze needs (`op`, `before`, `after`, `ts_ms`, `source`, Kafka coordinates, schema
+id), so the consumer is a faithful preview of a bronze row:
+
+| Json field | Bronze column (Task 2 E9) | Note |
+|---|---|---|
+| `op` | `cdc_op` | |
+| `before`, `after` | `before`, `after` (structs) | same field names/order; decimals and timestamps are strings in both (D3) |
+| `ts_ms` | `cdc_ts` | epoch ms → `TimestampType` |
+| `source.ts_ms` | `cdc_source_ts` | |
+| `source.lsn` / `source.txId` / `source.table` | `cdc_lsn` / `cdc_tx_id` / `cdc_table` | |
+| `source.snapshot` | `cdc_is_snapshot` (`≠ "false"`) | |
+| `topic` / `partition` / `offset` / `kafka_ts_ms` | `kafka_topic` / `kafka_partition` / `kafka_offset` / `kafka_ts` | rename only (K2) |
+| `value_schema_id` | `kafka_value_schema_id` | |
+| `key_schema_id`, `headers` | optional `kafka_key_schema_id`, `kafka_headers` | new candidates for the Task 4 model; not required |
+| `key` | not stored (PK is inside `before`/`after`) | |
+| `consumed_ts_ms` | – (bronze has `ingest_ts`) | |
+| tombstone record | dropped before decoding (Task 2 E6) | consumer prints it, bronze drops it |
+| value decode error | consumer: skip + ERROR; bronze: quarantine (Task 4 decides, Q6) | |
+
+Forward risk for Task 4 (not a Task 3 decision): the consumer decodes each message with its own writer schema; Spark
+`from_avro` takes **one** schema per expression, and AVRO binary is not self-describing, so a topic holding two value
+schema ids (after an E8 evolution) cannot be decoded with a single "latest" schema. Task 4 must split by
+`kafka_value_schema_id` or decode per id (MR6 below).
+
+### K12. Model risks
+
+| # | Risk | Mitigation |
+|---|---|---|
+| MR1 | The decoding library tags unions with branch/record names (as the console consumer does) | K8.1 forbids it; AC8 `union_wrapped`; unit test (AC17) **→ KA1** |
+| MR2 | Library converts AVRO logical types to Python objects that `json.dumps` cannot serialise, or `Decimal` → exponent form (`0E-2`) | K8.2 rendering via a custom default; unit test; not in use today **→ KA2** |
+| MR3 | Non-compact separators or sorted keys break the approved grep-based checks (AC9) | K3 serialization rules are binding |
+| MR4 | stdout not UTF-8 in the container → `UnicodeEncodeError` on `Kraków` | KA4 |
+| MR5 | PII copied to container logs | K5 masking switch, log rotation (F15) |
+| MR6 | Multiple value schema ids per topic in Task 4 Spark (K11) | carry to the Task 4 spec / ADR |
+
+### Issues for the analyst (approved blocks not changed)
+
+| # | Severity | Where | Issue | Proposal |
+|---|---|---|---|---|
+| I1 | medium | AC9 spot check | `grep '"product_id":7'` also matches `"product_id":70`–`79` and `7xx`. Every `make test` run inserts (and deletes) one AC9 fixture product, so ids ≥ 70 appear in the topic after ~30 runs, and `tail -1` may then pick the `d` of product 70 (with `after: null`) | grep the key instead: `grep '"key":{"product_id":7}'` (K3 order and compact separators make this exact) (RESOLVED 2026-11-26 by orchestrator: AC9 now greps `"key":{"product_id":7}`) |
+| I2 | low | AC14 expected output | "2 records … and `{"id":…}`" does not say where the value is | with K3: `"value_format":"avro"`, `"value":{"id":…}`; tombstone record `"key_format":"raw_utf8","key":"k1"`; ERROR reason `magic byte 110 != 0` (K7) (RESOLVED 2026-11-26 by data-architect: AC14 expected output reworded, ADR 0003 §11) |
+| I3 | info | Block 4 | block 4 proposed a `kafka_*` prefix for the coordinates; the approved helpers use bare `topic`/`partition`/`offset` | model keeps the bare names (helpers are binding) and renames in bronze (K11); `kafka_ts_ms` keeps the prefix to avoid a clash with `ts_ms` |
+| I4 | info | `JSTAT` | it assumes every record is `debezium`; with a pattern override that includes a non-envelope topic it raises `KeyError` | none for the ACs (default pattern); the engineer's smoke test may filter on `value_format == "debezium"` |
+| I5 | info | F4 / AC13 / AC14 | the summary line is now fixed in K7 (`summary consumed=… printed=… errors=… tombstones=… key_warnings=… per_topic=…`); `errors=1 tombstones=1` and `errors=0` greps still match | none |
+
+### Decisions for the data-architect (→ ADR 0003)
+
+| # | Topic | Modeler requirement |
+|---|---|---|
+| KA1 | Decoder library behaviour | must decode with the **writer schema by id** and no reader schema, expose the key and value schema ids (bytes 1–4) for K3 fields 7/10, and return unions **unwrapped** (e.g. fastavro `return_record_name=False`; `confluent-kafka`'s `AvroDeserializer` does not return the schema id, so the header may need to be parsed by our code either way) |
+| KA2 | Logical types | how logical-type objects (`Decimal`, `datetime`, `date`, `UUID`) are rendered per K8.2 (custom JSON default, or disable logical-type conversion and format the primitives) |
+| KA3 | Mask key | confirm the per-process random HMAC key for K5 (no secret, no env variable) |
+| KA4 | Output encoding | guarantee UTF-8 stdout in the image (`PYTHONIOENCODING=utf-8` or `C.UTF-8` locale) and line-flushed/unbuffered output (latency AC11) |
+| KA5 | Env names | K-sections use the spec's names (`CONSUMER_OUTPUT`, `CONSUMER_MASK_PII`, …); if ADR 0003 renames them, the record shape does not change |
 
 ---
 
@@ -285,12 +586,12 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))' "$1" "${
 | AC6 | **The long-running consumer decodes all CDC topics** (in-network, `kafka:29092`) | after the stack has run ≥ 5 min: `docker compose logs --no-log-prefix consumer \| grep -oE '^shop\.public\.[a-z]+' \| sort \| uniq -c`; `docker compose logs consumer \| grep -cE ' ERROR \|Traceback'`; `docker compose logs --no-log-prefix --tail 5 consumer` | all 3 topics with count > 0 (`orders` ≥ snapshot count); `0`; readable lines as in block 2 (op label, key, commit time, columns with values, decimals like `19.90`) – no binary, no `{"string": …}` |
 | AC7 | **Completeness of a from-beginning read** | `KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -1` (record end offsets E); `CONSUME > /tmp/t3.jsonl; echo rc=$?`; `JSTAT < /tmp/t3.jsonl` | `rc=0`; for each of the 3 topics `first=0` (log start offset; `kafka-get-offsets.sh --time -2` if retention has deleted segments), `gaps=0 dups=0`, `last + 1 ≥ E` of that topic; no other topic in the output (pattern excludes heartbeat/internal); stderr summary shows `errors=0` |
 | AC8 | **Fidelity of decoded values** (contract E5/E6) | after running the Task 2 AC9 fixture once (6 statements) and ≥ 5 min of simulation: `CONSUME \| JSTAT` | `orders`: `r`, `c`, `u`, `d` all > 0; `customers`, `products`: `r`, `u`, `c`, `d` > 0; for all 3 topics `invariant_violations=0 union_wrapped=0 bad_decimals=0 bad_keys=0` |
-| AC9 | **Reconciliation: consumer output replayed per key = PostgreSQL** (current key generation) | `docker compose stop simulator`; `sleep 15`; `CONSUME > /tmp/t3.jsonl`; `S=$(JGEN_START < /tmp/t3.jsonl)`; per table `JREPLAY shop.public.<t> "$S" < /tmp/t3.jsonl` vs `echo "SELECT count(*) FROM <t>" \| PSQL`; orders status mix vs the Task 2 AC12 SQL; spot check: `grep '"topic":"shop.public.products"' /tmp/t3.jsonl \| grep '"product_id":7' \| tail -1` vs `echo "SELECT unit_price, weight_kg, stock_qty, is_available FROM products WHERE product_id=7" \| PSQL`; `docker compose start simulator` | counts equal per table (customers 60, products 40, orders = PG count); orders status string identical; the last product 7 event's `after` has the same `unit_price`/`weight_kg` strings (e.g. `"21.50"`/`"0.350"`), `stock_qty` and `is_available` as PG |
+| AC9 | **Reconciliation: consumer output replayed per key = PostgreSQL** (current key generation) | `docker compose stop simulator`; `sleep 15`; `CONSUME > /tmp/t3.jsonl`; `S=$(JGEN_START < /tmp/t3.jsonl)`; per table `JREPLAY shop.public.<t> "$S" < /tmp/t3.jsonl` vs `echo "SELECT count(*) FROM <t>" \| PSQL`; orders status mix vs the Task 2 AC12 SQL; spot check: `grep '"topic":"shop.public.products"' /tmp/t3.jsonl \| grep '"key":{"product_id":7}' \| tail -1` vs `echo "SELECT unit_price, weight_kg, stock_qty, is_available FROM products WHERE product_id=7" \| PSQL`; `docker compose start simulator` | counts equal per table (customers 60, products 40, orders = PG count); orders status string identical; the last product 7 event's `after` has the same `unit_price`/`weight_kg` strings (e.g. `"21.50"`/`"0.350"`), `stock_qty` and `is_available` as PG |
 | AC10 | **Readable pretty output for every op** | `docker compose run --rm --no-deps -T -e CONSUMER_FROM_BEGINNING=true -e CONSUMER_EXIT_AT_END=true consumer 2>/dev/null > /tmp/t3.txt`; `for l in SNAPSHOT INSERT UPDATE DELETE; do grep -m1 " $l " /tmp/t3.txt; done` | one sample line per op; `UPDATE` shows `col: old -> new` only for changed columns (orders: `status` and `updated_ts`); `DELETE` shows the full `before` with `status: CANCELLED`; each line starts with `shop.public.<t>[0]@<offset> sid=<id>`; `customers` lines show `city: null` or a plain city name |
 | AC11 | **End-to-end freshness** (PG commit → printed), streamed events since T0 | `T0=$(date -u +%s%3N)`; `docker compose run --rm --no-deps -T -e CONSUMER_OUTPUT=json -e CONSUMER_MAX_SECONDS=150 -e CONSUMER_AUTO_OFFSET_RESET=latest -e CONSUMER_GROUP_ID=t3-latency-$RANDOM consumer > /tmp/lat.jsonl` (a throwaway group starting at `latest`, so only new events are read); `JSTAT "$T0" < /tmp/lat.jsonl` | `shop.public.orders … latency_n` ≥ 20 (otherwise repeat longer) and `latency_p95_ms` ≤ 5000 (Task 2 measured ~0.5 s for the CDC part) |
 | AC12 | **Resume after a consumer restart**: no skipped offset, lag recovers | `docker compose stop consumer`; `KCLI kafka-consumer-groups.sh --describe --group shop-cdc-printer` (record `CURRENT-OFFSET` C of `shop.public.orders`); `sleep 60`; `T=$(date -u +%Y-%m-%dT%H:%M:%SZ)`; `docker compose start consumer`; `sleep 30`; `docker compose logs --no-log-prefix --since "$T" consumer \| grep -m1 -oE '^shop\.public\.orders\[0\]@[0-9]+'`; `KCLI kafka-consumer-groups.sh --describe --group shop-cdc-printer` | the first orders offset printed after the start = C (graceful stop committed everything; ≤ C would be an allowed at-least-once duplicate, > C is a FAIL); after 30 s `LAG` ≤ 5 on all 3 topics; `docker inspect -f '{{.State.ExitCode}}'` of the stopped container was `0` |
 | AC13 | **Graceful stop** | `time docker compose stop consumer`; `docker compose logs --no-log-prefix --tail 3 consumer`; `docker compose start consumer` | stop takes < 10 s (no SIGKILL after the grace period); the last lines contain the summary `consumed=… errors=0 …` |
-| AC14 | **Robustness on a scratch topic: schema evolution, tombstone, non-AVRO message** (shop topics untouched) | 1. `KCLI kafka-topics.sh --create --topic t3test.events --partitions 1 --replication-factor 1`; 2. produce 2 records with schema v1 `{"type":"record","name":"Evt","fields":[{"name":"id","type":"int"}]}` and 1 record with v2 (adds `{"name":"note","type":["null","string"],"default":null}`) via `kafka-avro-console-producer` (`--property value.schema=…`, broker `kafka:29092`, SR `http://localhost:8081`; run per ADR 0003 F10 so SR memory is respected); 3. produce, in this order, one raw text value and one `null` value (tombstone) via `kafka-console-producer.sh` (`--property parse.key=true --property key.separator=\| --property null.marker=NULL`, lines `k0\|not-avro` then `k1\|NULL`; offsets 3 and 4) *(verify `null.marker` in 3.7)*; 4. `CONSUME '^t3test\.' > /tmp/evo.jsonl 2> /tmp/evo.err; echo rc=$?`; 5. cleanup: `KCLI kafka-topics.sh --delete --topic t3test.events`; `curl -s -X DELETE localhost:8081/subjects/t3test.events-value`; `curl -s -X DELETE 'localhost:8081/subjects/t3test.events-value?permanent=true'` | `rc=0`; `/tmp/evo.jsonl`: 2 records with `value_schema_id` = A and `{"id":…}`, 1 record with a **different** id B and `"note"` present (decoded without restart); 1 record `"tombstone": true` with key `k1` (raw key + WARNING, F8); `/tmp/evo.err`: one INFO `schema change on t3test.events: value schema id A -> B` and one ERROR naming offset 3 and "magic byte"; summary `errors=1 tombstones=1`; after cleanup `make topics` and `make subjects` show no `t3test` entry |
+| AC14 | **Robustness on a scratch topic: schema evolution, tombstone, non-AVRO message** (shop topics untouched) | 1. `KCLI kafka-topics.sh --create --topic t3test.events --partitions 1 --replication-factor 1`; 2. produce 2 records with schema v1 `{"type":"record","name":"Evt","fields":[{"name":"id","type":"int"}]}` and 1 record with v2 (adds `{"name":"note","type":["null","string"],"default":null}`) via `kafka-avro-console-producer` run as a one-shot container from the SR image, not `exec` (ADR 0003 §7, F10): `docker compose run --rm --no-deps -T --entrypoint kafka-avro-console-producer schema-registry --bootstrap-server kafka:29092 --topic t3test.events --property schema.registry.url=http://schema-registry:8081 --property value.schema=…`; 3. produce, in this order, one raw text value and one `null` value (tombstone) via `kafka-console-producer.sh` (`--property parse.key=true --property key.separator=\| --property null.marker=NULL`, lines `k0\|not-avro` then `k1\|NULL`; offsets 3 and 4) (`null.marker` verified in 3.7.2, ADR 0003 §7); 4. `CONSUME '^t3test\.' > /tmp/evo.jsonl 2> /tmp/evo.err; echo rc=$?`; 5. cleanup: `KCLI kafka-topics.sh --delete --topic t3test.events`; `curl -s -X DELETE localhost:8081/subjects/t3test.events-value`; `curl -s -X DELETE 'localhost:8081/subjects/t3test.events-value?permanent=true'` | `rc=0`; `/tmp/evo.jsonl` (K3 shapes, K9): offsets 0–1 with `"value_format":"avro"`, `value_schema_id` = A and `"value":{"id":…}` (no `note`); offset 2 with a **different** `value_schema_id` B and `"value":{"id":…,"note":…}` (decoded without restart); no record for offset 3; offset 4 `"tombstone":true` with `"key_format":"raw_utf8","key":"k1"` (raw key + WARNING, F8); `/tmp/evo.err`: one INFO `schema change on t3test.events: value schema id A -> B` and one ERROR `decode error topic=t3test.events partition=0 offset=3 part=value reason=magic byte 110 != 0` (K7); summary `errors=1 tombstones=1`; after cleanup `make topics` and `make subjects` show no `t3test` entry |
 | AC15 | **Host access through the EXTERNAL listener with the Python client** (dual listeners, CLAUDE.md pitfall) | `docker run --rm --network host -e KAFKA_BOOTSTRAP_SERVERS=localhost:9092 -e SCHEMA_REGISTRY_URL=http://localhost:8081 -e CONSUMER_OUTPUT=json -e CONSUMER_FROM_BEGINNING=true -e CONSUMER_EXIT_AT_END=true <consumer image from docker compose config --images> > /tmp/host.jsonl; echo rc=$?`; `JSTAT < /tmp/host.jsonl` | `rc=0`; 3 topics, `gaps=0 dups=0`, counts ≥ the AC7 counts (more if the simulator wrote in between); proves `localhost:9092` + `localhost:8081` work from the host network while the service uses `kafka:29092` |
 | AC16 | **Config only from env; fail fast** | `docker compose run --rm --no-deps -e KAFKA_BOOTSTRAP_SERVERS= consumer; echo rc=$?`; `git grep -nE 'kafka:29092\|localhost:9092\|schema-registry:8081' -- consumer/*.py consumer/**/*.py` | `rc=2` and a one-line message naming the missing variable; the grep finds nothing in Python code (addresses only in compose / README / tests) |
 | AC17 | **Unit tests** (offline, no broker) | `docker compose run --rm --no-deps --entrypoint python consumer -m unittest discover -s consumer/tests -v` (exact invocation per the engineer's README) | all pass; tests cover at least: wire-format header (magic byte, big-endian schema id, too-short message), schema cache (one SR call per id), union unwrapping, `r/c/u/d` pretty rendering incl. the `u` diff, tombstone, unknown magic byte → skip, unknown schema id (404) → error, SR unreachable → retry not skip, decimal and variable-fraction timestamp strings kept verbatim, PII masking flag |
@@ -345,7 +646,7 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))' "$1" "${
 | R6 | Schema Registry OOM when Task 2 and Task 3 checks both run JVMs in the SR container | SR restart → Connect converter retries, test flakiness | F10; AC20 |
 | R7 | Host Python 3.15 cannot install the pinned libraries | native host run fails | AC15 uses the image with `--network host`; native run optional (F11) |
 | R8 | Consumer started before the CDC topics exist (clean start) and a library that does not refresh pattern subscriptions | consumer prints nothing until restarted | F11 requirement; AC18 checks it on a clean start; metadata refresh interval set in ADR 0003 |
-| R9 | `kafka-console-producer` `null.marker` not available in Kafka 3.7 tools | AC14 tombstone step cannot be produced that way | verify during build; fallback: a tiny produce with the consumer image's library in a test script (test-only code) |
+| R9 | `kafka-console-producer` `null.marker` not available in Kafka 3.7 tools | AC14 tombstone step cannot be produced that way | **Resolved** (ADR 0003 §7): `null.marker` is in the 3.7.2 tool's help text |
 | R10 | Group offsets expire after 7 days of the service being stopped | re-print of the whole retained topics | runbook note; harmless for a printer |
 
 ---
@@ -360,8 +661,8 @@ print(len(state), "|".join("%s=%d" % kv for kv in sorted(st.items())))' "$1" "${
 - [x] Upstream exists and is released (Task 2 release PASS: topics, subjects, AVRO wire format, dual listeners)
 - [x] Nothing contradicts `docs/TASKS.md` or `CLAUDE.md` (AVRO + Schema Registry, single-node KRaft, dual listeners, Python 3.11, env-only config, pinned tags)
 - [x] Open questions Q1–Q9 answered by Head of Data (2026-11-26: all recommended defaults approved)
-- [ ] `## Data model` section filled by data-modeler
-- [ ] ADR 0003 for Task 3 decisions by data-architect
+- [x] `## Data model` section filled by data-modeler
+- [x] ADR 0003 for Task 3 decisions by data-architect (`docs/adr/0003-task-3-kafka-schema-registry-consumer.md`, APPROVED)
 
 ---
 
