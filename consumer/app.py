@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import Any, Callable
 
 import fastavro
 from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, KafkaException, Message, TopicPartition
@@ -99,14 +99,61 @@ def setup_streams_and_logging() -> None:
     root.setLevel(logging.INFO)
 
 
-def client_config(cfg: Config, runtime: Runtime) -> dict[str, Any]:
+class RepeatLimiter:
+    """At most one WARNING per key per window; the next one reports how many were suppressed.
+
+    librdkafka retries a dead broker several times per second and reports every attempt (~15 errors/s per error
+    code). Without a limit, a broker restart (AC22) would flood the service log and bury the decoded events.
+    """
+
+    def __init__(self, window_sec: float = 60.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self._window = window_sec
+        self._clock = clock
+        self._last: dict[Any, float] = {}
+        self._suppressed: dict[Any, int] = {}
+
+    def warn(self, key: Any, text: str) -> None:
+        now = self._clock()
+        last = self._last.get(key)
+        if last is not None and now - last < self._window:
+            self._suppressed[key] = self._suppressed.get(key, 0) + 1
+            return
+        self._last[key] = now
+        repeats = self._suppressed.pop(key, 0)
+        suffix = f" ({repeats} similar suppressed in the last {self._window:g} s)" if repeats else ""
+        log.warning("%s%s", text, suffix)
+
+
+class LibrdkafkaLog:
+    """Target of the client's `logger` property: librdkafka's own log lines go to DEBUG only.
+
+    Every error condition librdkafka logs (e.g. `FAIL` = connection refused, sent at syslog level 3) is ALSO
+    delivered to `error_cb`. Logging both would print each failure twice, once as ERROR, so `error_cb` is the single,
+    rate-limited WARNING path, and the raw lines stay available with LOG_LEVEL=DEBUG. A plain object with `log()`
+    is enough for confluent-kafka (it calls `logger.log(level, "%s [%s] %s", facility, name, message)`).
+    """
+
+    def __init__(self) -> None:
+        self._log = logging.getLogger("librdkafka")
+
+    def log(self, level: int, msg: str, *args: Any) -> None:
+        self._log.debug(msg, *args)
+
+
+def make_error_cb(runtime: Runtime, limiter: RepeatLimiter) -> Callable[[KafkaError], None]:
     def on_error(err: KafkaError) -> None:
-        # Broker restarts (AC22) surface here as transient errors; librdkafka reconnects by itself. Only a fatal
-        # error ends the process, and then the restart policy creates a fresh client.
-        log.warning("kafka client error: %s", err.str())
+        # Broker restarts (AC22) surface here as transient errors; librdkafka reconnects by itself, so they are
+        # WARNING, never ERROR. A fatal error ends the process (logged once as ERROR by the run loop), and the
+        # restart policy creates a fresh client.
         if err.fatal():
             runtime.fatal_error = err.str()
+            return
+        limiter.warn(("client", err.code()), f"kafka client error: {err.str()}")
 
+    return on_error
+
+
+def client_config(cfg: Config, runtime: Runtime, limiter: RepeatLimiter | None = None) -> dict[str, Any]:
     return {
         "bootstrap.servers": cfg.bootstrap_servers,
         "group.id": cfg.effective_group_id,
@@ -122,8 +169,8 @@ def client_config(cfg: Config, runtime: Runtime) -> dict[str, Any]:
         "topic.metadata.refresh.interval.ms": 15000,
         # Caps the prefetch buffer (default 64 MB) so a from-beginning read stays far below mem_limit 256m.
         "queued.max.messages.kbytes": 16384,
-        "error_cb": on_error,
-        "logger": logging.getLogger("librdkafka"),
+        "error_cb": make_error_cb(runtime, limiter or RepeatLimiter()),
+        "logger": LibrdkafkaLog(),
     }
 
 
@@ -195,13 +242,21 @@ class EndTracker:
 
 
 class Runner:
-    def __init__(self, cfg: Config, consumer: Consumer, processor: MessageProcessor, runtime: Runtime) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        consumer: Consumer,
+        processor: MessageProcessor,
+        runtime: Runtime,
+        limiter: RepeatLimiter | None = None,
+    ) -> None:
         self.cfg = cfg
         self.consumer = consumer
         self.processor = processor
         self.runtime = runtime
         self.ends = EndTracker(cfg) if cfg.exit_at_end else None
         self.group_mode = not cfg.from_beginning
+        self.limiter = limiter or RepeatLimiter()
 
     # ---- subscription ----------------------------------------------------------------------------------------
     def _on_assign(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
@@ -287,7 +342,8 @@ class Runner:
                 continue
             if msg.error():
                 # Per-partition errors (e.g. a topic deleted under the subscription) are informational for a printer.
-                log.warning("kafka message error: %s", msg.error().str())
+                err = msg.error()
+                self.limiter.warn(("message", err.code(), msg.topic()), f"kafka message error: {err.str()}")
                 continue
 
             code = self._handle(msg)
@@ -345,9 +401,10 @@ class Runner:
         if self.group_mode and code == EXIT_OK:
             self._commit_stored()
         try:
-            # Group mode: leaves the group at once (no 45 s session timeout for the next start). With
-            # CONSUMER_ON_ERROR=fail the auto-commit still writes the offsets of records already printed; the
-            # failing message itself was never stored, so it is read again after a restart.
+            # Group mode: leaves the group at once (no 45 s session timeout for the next start).
+            # CONSUMER_ON_ERROR=fail (exit 1): close() auto-commits the offsets of the records already PRINTED
+            # (they were stored after writing, so committing them is correct); the failing message was never
+            # stored, so it is NOT committed and is read again after a restart.
             self.consumer.close()
         except (KafkaException, RuntimeError) as exc:
             log.warning("consumer close failed: %s", exc)
@@ -386,12 +443,13 @@ def main() -> int:
         cfg.schema_registry_url, should_stop=runtime.should_stop, on_wait=runtime.heartbeat
     )
     processor = MessageProcessor(registry, cfg.output, cfg.mask_pii)
+    limiter = RepeatLimiter()  # shared by error_cb and per-message errors
     try:
-        consumer = Consumer(client_config(cfg, runtime))
+        consumer = Consumer(client_config(cfg, runtime, limiter))
     except (KafkaException, ValueError) as exc:
         log.error("cannot create the kafka consumer: %s", exc)
         return EXIT_FAIL
 
-    code = Runner(cfg, consumer, processor, runtime).run()
+    code = Runner(cfg, consumer, processor, runtime, limiter).run()
     log.info(processor.stats.summary())
     return code

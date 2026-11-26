@@ -6,7 +6,7 @@ SVC ?=
 GROUP ?= shop-cdc-printer
 
 .PHONY: up down reset clean-start logs ps psql cdc-register cdc-restart cdc-status topics subjects test \
-        consume consume-json consumer-logs groups consumer-test
+        consume consume-json consumer-logs groups consumer-test test-ac14
 
 up: ## build and start the stack in the background
 	$(COMPOSE) up -d --build
@@ -79,6 +79,11 @@ groups: ## list consumer groups and describe GROUP (default shop-cdc-printer) wi
 # AC17: offline unit tests inside the consumer image (no broker needed). Run from WORKDIR /app.
 consumer-test: ## consumer unit tests (unittest, offline) inside the consumer image
 	$(COMPOSE) run --rm --no-deps -T --entrypoint python consumer -m unittest discover -s consumer/tests -t . -v
+
+# Not part of `make test`: it creates and deletes the scratch topic t3test.events and its subject (cleanup also on
+# failure); the shop.* topics are never touched.
+test-ac14: ## Task 3 AC14: schema evolution, tombstone and a non-AVRO message on a scratch topic (cleans up after itself)
+	COMPOSE="$(COMPOSE)" bash infra/t3_ac14.sh
 
 test: ## smoke test of the running stack (PASS/FAIL per check, exit 0 only if all pass)
 	COMPOSE="$(COMPOSE)" bash infra/smoke_test.sh

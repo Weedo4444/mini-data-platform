@@ -11,7 +11,17 @@ from tempfile import TemporaryDirectory
 
 from confluent_kafka import TopicPartition
 
-from consumer.app import EXIT_FAIL, EXIT_OK, EndTracker, Runner, Runtime, client_config
+from consumer.app import (
+    EXIT_FAIL,
+    EXIT_OK,
+    EndTracker,
+    LibrdkafkaLog,
+    RepeatLimiter,
+    Runner,
+    Runtime,
+    client_config,
+    make_error_cb,
+)
 from consumer.config import ConfigError, load_config
 from consumer.processor import MessageProcessor
 from consumer.registry import SchemaRegistryClient
@@ -187,6 +197,59 @@ class RunnerTest(unittest.TestCase):
         with self.assertLogs("consumer", logging.INFO):
             tracker.resolve(FakeConsumer([], {("t", 0): (5, 5)}))  # type: ignore[arg-type]
         self.assertTrue(tracker.all_done())
+
+
+class FakeKafkaError:
+    def __init__(self, code: int, text: str, fatal: bool = False) -> None:
+        self._code, self._text, self._fatal = code, text, fatal
+
+    def code(self) -> int:
+        return self._code
+
+    def str(self) -> str:
+        return self._text
+
+    def fatal(self) -> bool:
+        return self._fatal
+
+
+class ClientErrorLoggingTest(unittest.TestCase):
+    """Review B1: a dead broker must give a few WARNING lines, never ERROR, and never a flood."""
+
+    def test_dead_broker_flood_is_rate_limited_and_never_error(self) -> None:
+        now = [0.0]
+        limiter = RepeatLimiter(window_sec=60, clock=lambda: now[0])
+        on_error = make_error_cb(Runtime(), limiter)
+        transport = FakeKafkaError(-195, "kafka.test:29999/bootstrap: Connect failed: Connection refused")
+        all_down = FakeKafkaError(-187, "1/1 brokers are down")
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            for _ in range(120):  # ~8 s of librdkafka retries (15/s per code, measured)
+                on_error(transport)
+                on_error(all_down)
+                now[0] += 0.066
+            now[0] = 61.0
+            on_error(transport)  # after the window: one line again, with the suppressed count
+        levels = [r.levelname for r in logs.records]
+        self.assertNotIn("ERROR", levels)
+        self.assertEqual(levels, ["WARNING"] * 3)
+        self.assertEqual(logs.records[0].getMessage(), "kafka client error: " + transport.str())
+        self.assertIn("(119 similar suppressed in the last 60 s)", logs.records[2].getMessage())
+
+    def test_fatal_error_sets_flag_without_warning(self) -> None:
+        runtime = Runtime()
+        on_error = make_error_cb(runtime, RepeatLimiter())
+        with self.assertNoLogs("consumer", logging.WARNING):
+            on_error(FakeKafkaError(-150, "fenced", fatal=True))
+        self.assertEqual(runtime.fatal_error, "fenced")
+
+    def test_librdkafka_log_lines_go_to_debug_only(self) -> None:
+        rdlog = LibrdkafkaLog()
+        with self.assertLogs("librdkafka", logging.DEBUG) as logs:
+            # How confluent-kafka calls it for a refused connection: syslog level 3 mapped to logging.ERROR (40).
+            rdlog.log(logging.ERROR, "%s [%s] %s", "FAIL", "rdkafka#consumer-1", "Connect failed: Connection refused")
+        self.assertEqual([r.levelname for r in logs.records], ["DEBUG"])
+        self.assertEqual(logs.records[0].getMessage(), "FAIL [rdkafka#consumer-1] Connect failed: Connection refused")
+        self.assertIsInstance(client_config(load_config(BASE), Runtime())["logger"], LibrdkafkaLog)
 
 
 if __name__ == "__main__":

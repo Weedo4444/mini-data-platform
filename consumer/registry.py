@@ -46,7 +46,9 @@ def http_get(url: str, timeout: float) -> tuple[int, bytes]:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (URL comes from config)
             return response.status, response.read()
     except urllib.error.HTTPError as exc:
-        # urllib raises for every non-2xx answer; the status is what decides between "skip" and "retry".
+        # urllib raises for every non-2xx answer; the status is what decides between "skip" and "retry". The
+        # error object holds the open response: close it, or every 404/503 leaks a socket until GC.
+        exc.close()
         return exc.code, b""
 
 

@@ -38,7 +38,51 @@ TABLES="customers products orders"
 
 TMP=$(mktemp -d)
 STATS_PID=""
-trap '[ -n "$STATS_PID" ] && kill "$STATS_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
+LAT_GROUP=""   # throwaway T3-AC11 group while it may exist; the exit trap deletes it if the test is interrupted
+LAT_RUN=""     # name of the T3-AC11 `compose run` container while it may still be running
+
+# Stops the sampler AND its running child (`docker stats` / `sleep`): killing only the subshell would orphan the
+# child. SIGSTOP first, so the loop cannot start a new child between the two kills.
+stop_sampler() {
+    [ -n "$STATS_PID" ] || return 0
+    kill -STOP "$STATS_PID" 2>/dev/null
+    pkill -P "$STATS_PID" 2>/dev/null
+    kill -TERM "$STATS_PID" 2>/dev/null
+    kill -CONT "$STATS_PID" 2>/dev/null
+    wait "$STATS_PID" 2>/dev/null
+    STATS_PID=""
+}
+
+# Deletes consumer group $1; succeeds when it is gone (or never existed). Retries because the coordinator refuses
+# to delete a group until the member that just stopped has left it.
+delete_group() {
+    local kcg="$COMPOSE exec -T -e KAFKA_HEAP_OPTS=-Xmx128m kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:29092"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        $kcg --delete --group "$1" >/dev/null 2>&1 && return 0
+        $kcg --list 2>/dev/null | grep -qx "$1" || return 0
+        sleep 3
+    done
+    return 1
+}
+
+cleanup() {
+    stop_sampler
+    if [ -n "$LAT_RUN" ]; then
+        # Stop the interrupted consumer FIRST (graceful: it commits and leaves the group). Deleting the group while
+        # it still runs would fail, or be undone by its final commit, which re-creates the group.
+        docker stop -t 15 "$LAT_RUN" >/dev/null 2>&1
+        docker rm -f "$LAT_RUN" >/dev/null 2>&1
+    fi
+    if [ -n "$LAT_GROUP" ]; then
+        if delete_group "$LAT_GROUP"; then
+            echo "---- cleanup: deleted throwaway group $LAT_GROUP"
+        else
+            echo "---- cleanup: could not delete group $LAT_GROUP (remove it with: make groups / kafka-consumer-groups.sh --delete)"
+        fi
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 # T3-AC20 needs the memory PEAK of schema-registry and the consumer containers over the whole test, so a background
 # sampler records `docker stats` every ~2 s from the start (both Task 2 and Task 3 reads happen in between).
@@ -57,10 +101,11 @@ PSQL() { $COMPOSE exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES
 
 # All events of a topic as JSON lines, read for at most $2 seconds (default 30). One-shot container from the SR image
 # (ADR 0003 section 7, F10): the tool JVM gets its own memory limit and can never push the registry into the OOM
-# killer. The registry is therefore reached by its service name, not localhost.
+# killer. The registry is therefore reached by its service name, not localhost. No auto-commit: the tool's random
+# `console-consumer-NNNNN` group would otherwise keep committed offsets and stay in `--list` for 7 days.
 AVRO() { $COMPOSE run --rm --no-deps -T --entrypoint timeout schema-registry "${2:-30}" kafka-avro-console-consumer \
   --bootstrap-server kafka:29092 --property schema.registry.url=http://schema-registry:8081 \
-  --topic "$1" --from-beginning 2>/dev/null; }
+  --consumer-property enable.auto.commit=false --topic "$1" --from-beginning 2>/dev/null; }
 
 CDCSTAT() { python3 -c '
 import sys, json, collections
@@ -354,7 +399,7 @@ for t in $TABLES; do
     # One-shot container, not exec (F10, see AVRO above).
     $COMPOSE run --rm --no-deps -T --entrypoint timeout schema-registry 40 kafka-avro-console-consumer \
         --bootstrap-server kafka:29092 --property schema.registry.url=http://schema-registry:8081 \
-        --property print.key=true --topic "shop.public.$t" --from-beginning \
+        --consumer-property enable.auto.commit=false --property print.key=true --topic "shop.public.$t" --from-beginning \
         2>"$TMP/ac22-$t.err" >"$TMP/ac22-$t.txt"
     ops=$(grep -oE '"op":"[cud]"' "$TMP/ac22-$t.txt" | sort | uniq -c | tr -s ' ' | tr '\n' ' ')
     new=$(SINCE "$TMP/ac22-$t.txt" "$T0_MS")
@@ -584,16 +629,13 @@ fi
 T3_LAT_SEC="${SMOKE_T3_LATENCY_SEC:-90}"
 lat_group="t3-latency-$$-$RANDOM"
 T0_T3=$(date -u +%s%3N)
-$COMPOSE run --rm --no-deps -T -e CONSUMER_OUTPUT=json -e CONSUMER_MAX_SECONDS="$T3_LAT_SEC" \
+LAT_GROUP="$lat_group"; LAT_RUN="$lat_group"   # known container name, so the exit trap can stop it
+$COMPOSE run --rm --no-deps -T --name "$LAT_RUN" -e CONSUMER_OUTPUT=json -e CONSUMER_MAX_SECONDS="$T3_LAT_SEC" \
     -e CONSUMER_AUTO_OFFSET_RESET=latest -e CONSUMER_GROUP_ID="$lat_group" consumer >"$TMP/lat.jsonl" 2>"$TMP/lat.err"
 lat_rc=$?
+LAT_RUN=""
 deleted=0
-for _ in 1 2 3 4 5; do
-    if KCLI kafka-consumer-groups.sh --delete --group "$lat_group" >/dev/null 2>&1; then deleted=1; break; fi
-    # Already gone (never committed) also counts; otherwise wait for the coordinator to see the group empty.
-    KCLI kafka-consumer-groups.sh --list 2>/dev/null | grep -qx "$lat_group" || { deleted=1; break; }
-    sleep 3
-done
+if delete_group "$lat_group"; then deleted=1; LAT_GROUP=""; fi
 lline=$(JSTAT "$T0_T3" <"$TMP/lat.jsonl" | grep '^shop.public.orders ')
 lat_n=$(jstatval "$lline" latency_n); lat_p95=$(jstatval "$lline" latency_p95_ms)
 if [ "$lat_rc" = 0 ] && [ "${lat_n:-0}" -ge "$AC11_MIN_EVENTS" ] 2>/dev/null && [ "$lat_p95" != None ] \
@@ -605,7 +647,7 @@ fi
 
 # T3-AC20 – resources: peak memory over the whole test (sampler started at the top), explicit consumer limit,
 # no OOM kill anywhere in the project.
-kill "$STATS_PID" 2>/dev/null; STATS_PID=""
+stop_sampler
 sr_name=$(docker inspect -f '{{.Name}}' "$($COMPOSE ps -q schema-registry)" 2>/dev/null | sed 's|^/||')
 project_prefix="${sr_name%-schema-registry-*}"
 cons_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q consumer)" 2>/dev/null)
@@ -625,7 +667,7 @@ for line in open(path):
     if name == sr:
         samples += 1
         sr_pct = max(sr_pct, float(pct.rstrip("%") or 0)); sr_mib = max(sr_mib, mib(usage.split("/")[0]))
-    elif name.startswith(prefix + "-consumer-"):  # the service and every `compose run` container
+    elif name.startswith(prefix + "-consumer-") or name.startswith("t3-latency-"):  # service, `compose run`, T3-AC11
         cons_mib = max(cons_mib, mib(usage.split("/")[0]))
 print("%.1f %.0f %.1f %d" % (sr_pct, sr_mib, cons_mib, samples))' "$TMP/stats.txt" "$sr_name" "$project_prefix" 2>/dev/null)
 read -r sr_pct sr_mib cons_mib n_samples <<<"${ac20:-0 0 0 0}"

@@ -140,6 +140,10 @@ class MessageProcessor:
 
     def _add_envelope(self, record: dict[str, Any], decoded: dict[str, Any]) -> None:
         envelope = to_jsonable(decoded)
+        # K3 asymmetry on purpose: op/before/after/source/ts_ms/transaction are part of every Debezium envelope,
+        # so a missing one is printed as null (consumers can rely on the key being there); ts_us/ts_ns were added
+        # in later Debezium versions, so K3 omits them when the writer schema has no such field (K9: a record
+        # shows exactly the fields of its writer schema).
         for name in ENVELOPE_ORDER:
             if name in OPTIONAL_ENVELOPE and name not in envelope:
                 continue

@@ -49,7 +49,7 @@ An empty value counts as unset. Any invalid value → one `ERROR invalid configu
 | `CONSUMER_MAX_MESSAGES` | no | `0` | integer ≥ 0 (0 = unlimited) |
 | `CONSUMER_MAX_SECONDS` | no | `0` | integer ≥ 0 (0 = unlimited) |
 | `CONSUMER_OUTPUT` | no | `pretty` | `pretty` \| `json` |
-| `CONSUMER_ON_ERROR` | no | `skip` | `skip` \| `fail` (exit 1 at the first undecodable value; never use it for the service: restart loop) |
+| `CONSUMER_ON_ERROR` | no | `skip` | `skip` \| `fail` (exit 1 at the first undecodable value; in group mode the records already printed are committed, the failing message is not, so it is read again after a restart; never use `fail` for the service: restart loop) |
 | `CONSUMER_MASK_PII` | no | `false` | `true` \| `false` – replaces `first_name`, `last_name`, `email` with `***<8 hex>` (HMAC with a random per-process key) |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` |
 
@@ -75,6 +75,8 @@ Stderr lines other tools rely on (K7, keep the wording):
 … WARNING decode error topic=<t> partition=<p> offset=<o> part=key reason=<reason> – key printed raw
 … INFO schema change on <topic>: value schema id <old> -> <new>
 … WARNING schema registry unreachable (<reason>), retry in <s> s
+… WARNING kafka client error: <librdkafka error>   (broker unreachable/restarting; at most one per error code per 60 s,
+                                                   the next one adds "(<n> similar suppressed in the last 60 s)")
 … INFO summary consumed=<n> printed=<n> errors=<n> tombstones=<n> key_warnings=<n> per_topic=<topic>:<n>,…
 ```
 
@@ -87,6 +89,9 @@ Exit codes: `0` normal stop (end offsets, max messages/seconds, SIGTERM/SIGINT, 
   the summary is logged, exit 0 – about 1 s in practice.
 - Healthcheck: `/tmp/heartbeat` is touched every 1–2 s (well within the 5 s contract) by the poll loop and by the Schema Registry retry
   loop; an outage is a wait, not unhealthy.
+- Broker down / restarting: librdkafka reconnects by itself. Its errors are logged as WARNING only (never ERROR), at
+  most once per error code per 60 s; librdkafka's own log lines are DEBUG (`LOG_LEVEL=DEBUG` shows them). Only a
+  fatal client error is an ERROR and exits 1.
 - New CDC topics are picked up by the regex subscription within ~15 s (`topic.metadata.refresh.interval.ms`).
 
 ## Tests (offline, no broker)

@@ -64,6 +64,11 @@ make subjects                                      # shop.public.<table>-key / -
 make consumer-logs                                 # decoded CDC events, one line per event (Ctrl-C to leave)
 make test                                          # smoke test: PASS/FAIL per check, exit 0 only if all pass (waits SMOKE_MIN_STREAM_SEC, default 300 s)
 ```
+`make test` knobs (env, optional): `SMOKE_MIN_STREAM_SEC` (default 300) – minimum streaming time since the snapshot
+before the CDC checks; `SMOKE_T3_LATENCY_SEC` (default 90) – how long the T3-AC11 latency check collects new events
+(needs ≥ 20 orders events; raise it in a slow simulator mode), e.g. `SMOKE_T3_LATENCY_SEC=150 make test`.
+The Task 2 checks print as `AC2` … `AC11`, `AC22`, `LIVE`; the Task 3 checks are prefixed `T3-` (`T3-AC2` … `T3-AC8`, `T3-AC11`,
+`T3-AC20`), because both specs number their criteria from AC1.
 
 **Simulator settings** (in `.env` or per command; see `docs/specs/task-1.md` for all values):
 ```bash
@@ -99,6 +104,7 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 | Consumer group offsets and lag | `make groups` (or `make groups GROUP=<id>`) |
 | Consumer unit tests (offline) | `make consumer-test` |
 | Smoke test | `make test` (`infra/smoke_test.sh`) |
+| Consumer robustness test (Task 3 AC14, scratch topic) | `make test-ac14` (`infra/t3_ac14.sh`) |
 
 **Common problems**
 - `port is already allocated` → another Postgres uses 5432: set `POSTGRES_HOST_PORT=55432` in `.env`.
@@ -241,6 +247,10 @@ set in `.env` (see `.env.example`), then `docker compose up -d consumer`.
   (the reset is refused while the service is running: the group must be empty).
 - PII: `CONSUMER_MASK_PII=true` in `.env`, then `docker compose up -d consumer` → `first_name`, `last_name`,
   `email` appear as `***<8 hex>`. The service log is rotated (json-file, 10 MB × 3), so at most ~30 MB of it exist.
+- Robustness check: `make test-ac14` (`infra/t3_ac14.sh`) produces to the scratch topic `t3test.events` two AVRO
+  schema versions, one non-AVRO value and one tombstone, reads them with the consumer and checks the output (schema
+  change without restart, one skipped `magic byte 110 != 0` error, tombstone with raw key). It deletes the topic and
+  the subject afterwards, also on failure; the shop topics are untouched. Separate from `make test` on purpose.
 - Logs: `make consumer-logs`; the container log file is removed with the container (`down`).
 
 **Troubleshooting**
