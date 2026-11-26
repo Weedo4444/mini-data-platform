@@ -10,13 +10,20 @@
 #   3. checks AC2-AC8, AC9 (fixture result), AC10, AC11, AC22 and LIVE – one PASS/FAIL line each. Events that prove
 #      capture works now (fixture rows, new orders) must have source.ts_ms >= T0 (taken just before the fixture),
 #      because the topics keep 7 days of older events, including the fixture rows of earlier runs
-# It never stops services or resets data (AC12-AC18/AC23 are manual on purpose).
+#   4. Task 3 (spec task-3 AC19, ADR 0003): checks T3-AC2..T3-AC8, T3-AC11, T3-AC20, read with our Python consumer
+#      (`docker compose run consumer`), not with kafka-avro-console-consumer. Labels carry a `T3-` prefix because
+#      the Task 2 checks above use the same AC numbers for different criteria.
+# It never stops services or resets data (Task 2 AC12-AC18/AC23, Task 3 AC9/AC12-AC15/AC18/AC22 are manual).
+# Throwaway consumer groups (T3-AC11) are deleted again; the on-demand reads use assign() and leave no group.
+# F10 (ADR 0003 section 7): the Java AVRO console tools run as one-shot `compose run --rm --no-deps schema-registry`
+# containers with their own memory limit, never `exec` inside the running registry.
 #
 # Environment:
 #   COMPOSE                 default "docker compose" (same override as the Makefile, e.g. "docker compose -p test")
 #   SMOKE_MIN_STREAM_SEC    default 300 – minimum streaming time since the snapshot before AC7/AC22 (demo mode: lower)
 #   SMOKE_READY_SEC         default 300 – how long the preflight waits for the connector and topics
 #   SMOKE_AC11_MIN_EVENTS   default 20 – minimum orders events since T0 for the AC11 p95
+#   SMOKE_T3_LATENCY_SEC    default 90 – how long the T3-AC11 consumer streams new events (>= 20 orders events)
 #   SMOKE_T0_MS             test knob only: override the "new events" anchor (a future value must make the
 #                           T0-anchored checks AC7/AC8/AC9/AC22 FAIL – that is how the check itself is tested)
 # Needs on the host: bash, docker compose, python3 (no jq, no host ports: everything runs through `compose exec`,
@@ -30,7 +37,13 @@ CONNECTOR=shop-postgres-cdc
 TABLES="customers products orders"
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+STATS_PID=""
+trap '[ -n "$STATS_PID" ] && kill "$STATS_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
+
+# T3-AC20 needs the memory PEAK of schema-registry and the consumer containers over the whole test, so a background
+# sampler records `docker stats` every ~2 s from the start (both Task 2 and Task 3 reads happen in between).
+( while :; do docker stats --no-stream --format '{{.Name}};{{.MemUsage}};{{.MemPerc}}' >>"$TMP/stats.txt" 2>/dev/null; sleep 2; done ) &
+STATS_PID=$!
 
 FAILS=0
 pass() { echo "PASS $1 $2"; }
@@ -42,9 +55,11 @@ info() { echo "---- $*"; }
 # shellcheck disable=SC2016  # single quotes on purpose: expansion must happen in the container, not here
 PSQL() { $COMPOSE exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA -v ON_ERROR_STOP=1'; }
 
-# All events of a topic as JSON lines, read for at most $2 seconds (default 30).
-AVRO() { $COMPOSE exec -T schema-registry timeout "${2:-30}" kafka-avro-console-consumer \
-  --bootstrap-server kafka:29092 --property schema.registry.url=http://localhost:8081 \
+# All events of a topic as JSON lines, read for at most $2 seconds (default 30). One-shot container from the SR image
+# (ADR 0003 section 7, F10): the tool JVM gets its own memory limit and can never push the registry into the OOM
+# killer. The registry is therefore reached by its service name, not localhost.
+AVRO() { $COMPOSE run --rm --no-deps -T --entrypoint timeout schema-registry "${2:-30}" kafka-avro-console-consumer \
+  --bootstrap-server kafka:29092 --property schema.registry.url=http://schema-registry:8081 \
   --topic "$1" --from-beginning 2>/dev/null; }
 
 CDCSTAT() { python3 -c '
@@ -336,8 +351,9 @@ esac
 live_m=$(echo "SELECT max(order_id) FROM orders" | PSQL 2>/dev/null)
 for t in $TABLES; do
     # stderr kept in its own file: decode errors (wrong magic byte, unknown schema id) are printed there.
-    $COMPOSE exec -T schema-registry timeout 40 kafka-avro-console-consumer \
-        --bootstrap-server kafka:29092 --property schema.registry.url=http://localhost:8081 \
+    # One-shot container, not exec (F10, see AVRO above).
+    $COMPOSE run --rm --no-deps -T --entrypoint timeout schema-registry 40 kafka-avro-console-consumer \
+        --bootstrap-server kafka:29092 --property schema.registry.url=http://schema-registry:8081 \
         --property print.key=true --topic "shop.public.$t" --from-beginning \
         2>"$TMP/ac22-$t.err" >"$TMP/ac22-$t.txt"
     ops=$(grep -oE '"op":"[cud]"' "$TMP/ac22-$t.txt" | sort | uniq -c | tr -s ' ' | tr '\n' ' ')
@@ -388,6 +404,236 @@ if [ -n "$live_m" ] && grep "^{\"order_id\":$live_m}" "$TMP/ac22-orders.txt" | g
     pass LIVE "newest order_id=$live_m in Postgres has its c event in shop.public.orders"
 else
     fail LIVE "newest order_id=${live_m:-<none>} in Postgres has no c event in shop.public.orders (capture stalled?)"
+fi
+
+# ==== 4. Task 3 checks (spec task-3 AC19: T3-AC2..T3-AC8, T3-AC11, T3-AC20) ========================================
+info "Task 3 checks (Python consumer)"
+
+# ---- spec helpers (docs/specs/task-3.md, block 5), adapted: `docker compose` -> $COMPOSE ----------------------------
+KCLI() { local tool=$1; shift; $COMPOSE exec -T -e KAFKA_HEAP_OPTS=-Xmx128m kafka /opt/kafka/bin/$tool --bootstrap-server kafka:29092 "$@"; }
+# On-demand consumer (assign(), no group): all matched topics from the beginning, json lines, exit 0 at the end
+# offsets taken at start. Same command as `make consume-json`. $1 = optional topic regex.
+CONSUME() { $COMPOSE run --rm --no-deps -T -e CONSUMER_OUTPUT=json -e CONSUMER_FROM_BEGINNING=true \
+  -e CONSUMER_EXIT_AT_END=true ${1:+-e CONSUMER_TOPIC_PATTERN="$1"} consumer; }
+JSTAT() { python3 -c '
+import sys, json, re, collections
+since = int(sys.argv[1]); by = collections.defaultdict(list)
+for l in sys.stdin:
+    if l.startswith("{"): e = json.loads(l); by[e["topic"]].append(e)
+PREC = {"unit_price": 2, "total_amount": 2, "weight_kg": 3}
+for t, ev in sorted(by.items()):
+    offs = [e["offset"] for e in ev]; s = sorted(offs)
+    gaps = sum(1 for a, b in zip(s, s[1:]) if b > a + 1); dups = len(s) - len(set(s))
+    ev = [e for e in ev if not e.get("tombstone")]
+    ops = collections.Counter(e["op"] for e in ev)
+    inv = sum(1 for e in ev if not ((e["op"] in ("r","c") and e["before"] is None and e["after"] is not None)
+              or (e["op"] == "u" and e["before"] is not None and e["after"] is not None)
+              or (e["op"] == "d" and e["before"] is not None and e["after"] is None)))
+    rows = [r for e in ev for r in (e["before"], e["after"]) if r]
+    wrapped = sum(1 for r in rows for v in r.values() if isinstance(v, dict))
+    baddec = sum(1 for r in rows for k, p in PREC.items() if k in r and not re.fullmatch(r"-?\d+\.\d{%d}" % p, str(r[k])))
+    badkey = sum(1 for e in ev if any((e["after"] or e["before"]).get(k) != v for k, v in e["key"].items()))
+    lat = sorted(e["consumed_ts_ms"] - e["source"]["ts_ms"] for e in ev if e["op"] != "r" and e["source"]["ts_ms"] >= since)
+    p95 = lat[int(0.95 * (len(lat) - 1))] if lat else None
+    print(t, "n=%d first=%d last=%d gaps=%d dups=%d" % (len(offs), s[0], s[-1], gaps, dups), dict(sorted(ops.items())),
+          "invariant_violations=%d union_wrapped=%d bad_decimals=%d bad_keys=%d latency_p95_ms=%s latency_n=%d"
+          % (inv, wrapped, baddec, badkey, p95, len(lat)))' "${1:-0}"; }
+# ---------------------------------------------------------------------------------------------------------------------
+
+# Value lookup in a JSTAT line: jstatval '<line>' u -> count of op u; jstatval '<line>' gaps -> 0
+jstatval() { python3 -c '
+import sys, ast
+line, k = sys.argv[1], sys.argv[2]
+a, b = line.index("{"), line.index("}") + 1
+ops = ast.literal_eval(line[a:b])
+kv = dict(p.split("=", 1) for p in (line[:a] + line[b:]).split() if "=" in p)
+print(ops.get(k, 0) if len(k) == 1 else kv.get(k, "None"))' "$1" "$2" 2>/dev/null || echo None; }
+# "topic:partition:offset" lines -> offset of partition 0 of topic $2
+offset_of() { printf '%s\n' "$1" | sed -n "s/^$2:0://p" | head -n 1; }
+T3_TOPICS="shop.public.customers shop.public.orders shop.public.products"
+
+# T3-AC2 – single-node KRaft: one voter, leader 1, metadata log advancing; no ZooKeeper service
+quorum=$(KCLI kafka-metadata-quorum.sh describe --status 2>&1)
+q_leader=$(printf '%s\n' "$quorum" | sed -n 's/^LeaderId:[[:space:]]*//p')
+q_voters=$(printf '%s\n' "$quorum" | sed -n 's/^CurrentVoters:[[:space:]]*//p')
+q_hw=$(printf '%s\n' "$quorum" | sed -n 's/^HighWatermark:[[:space:]]*//p')
+zk=$($COMPOSE ps --services 2>/dev/null | grep -ci zookeeper)
+if [ "$q_leader" = 1 ] && [ "$q_voters" = "[1]" ] && [ "${q_hw:-0}" -gt 0 ] 2>/dev/null && [ "$zk" = 0 ]; then
+    pass T3-AC2 "LeaderId=$q_leader CurrentVoters=$q_voters HighWatermark=$q_hw zookeeper_services=$zk"
+else
+    fail T3-AC2 "LeaderId=$q_leader CurrentVoters=$q_voters HighWatermark=$q_hw zookeeper_services=$zk"
+fi
+
+# T3-AC3 – dual listeners as designed (functional proof: T3-AC7 in-network; host access AC15 is manual)
+# shellcheck disable=SC2016  # expansion must happen in the container
+listeners=$($COMPOSE exec -T kafka sh -c 'echo "$KAFKA_LISTENERS|$KAFKA_ADVERTISED_LISTENERS"' 2>&1 | tr -d '\r')
+kport=$($COMPOSE port kafka 9092 2>&1)
+if [ "${listeners%%|*}" = "INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093" ] \
+   && printf '%s' "${listeners#*|}" | grep -qxE 'INTERNAL://kafka:29092,EXTERNAL://localhost:[0-9]+' \
+   && printf '%s' "$kport" | grep -qxE '127\.0\.0\.1:[0-9]+'; then
+    pass T3-AC3 "listeners=${listeners%%|*} advertised=${listeners#*|} host_port=$kport"
+else
+    fail T3-AC3 "listeners=${listeners%%|*} advertised=${listeners#*|} host_port=$kport"
+fi
+
+# T3-AC4 – topic contract enforced by the broker
+ac4_ok=1; ac4_msg=""
+for t in $T3_TOPICS; do
+    d=$(KCLI kafka-topics.sh --describe --topic "$t" 2>&1 | head -n 1)
+    if printf '%s' "$d" | grep -q 'PartitionCount: 1' && printf '%s' "$d" | grep -q 'ReplicationFactor: 1' \
+       && printf '%s' "$d" | grep -q 'cleanup.policy=delete' && printf '%s' "$d" | grep -q 'retention.ms=604800000'; then
+        ac4_msg="$ac4_msg $t:ok"
+    else
+        ac4_ok=0; ac4_msg="$ac4_msg $t:[$(printf '%s' "$d" | cut -c1-200)]"
+    fi
+done
+co=$(KCLI kafka-topics.sh --describe --topic __consumer_offsets 2>&1 | head -n 1)
+printf '%s' "$co" | grep -q 'ReplicationFactor: 1' || { ac4_ok=0; ac4_msg="$ac4_msg __consumer_offsets:[$co]"; }
+if [ "$ac4_ok" = 1 ]; then
+    pass T3-AC4 "partitions=1 rf=1 delete 7d:$ac4_msg; __consumer_offsets rf=1"
+else
+    fail T3-AC4 "$ac4_msg"
+fi
+
+# T3-AC5 – Schema Registry manages schemas: subjects, BACKWARD, versions, an incompatible schema is rejected.
+# curl runs inside the registry container (no JVM, F10 allows it) so the check does not depend on host ports.
+subjects=$(SR_GET /subjects 2>&1)
+compat=$(SR_GET /config 2>&1)
+versions=$(SR_GET /subjects/shop.public.orders-value/versions 2>&1)
+is_compat=$($COMPOSE exec -T schema-registry curl -sS --max-time 10 -X POST \
+    -H 'Content-Type: application/vnd.schemaregistry.v1+json' --data '{"schema":"\"string\""}' \
+    http://localhost:8081/compatibility/subjects/shop.public.orders-value/versions/latest 2>&1)
+missing=""
+for t in $TABLES; do
+    for kv in key value; do
+        printf '%s' "$subjects" | grep -q "\"shop.public.$t-$kv\"" || missing="$missing shop.public.$t-$kv"
+    done
+done
+if [ -z "$missing" ] && [ "$compat" = '{"compatibilityLevel":"BACKWARD"}' ] \
+   && printf '%s' "$versions" | grep -qE '^\[1(,[0-9]+)*\]$' && [ "$is_compat" = '{"is_compatible":false}' ]; then
+    pass T3-AC5 "6 CDC subjects, config=$compat orders-value versions=$versions incompatible schema -> $is_compat"
+else
+    fail T3-AC5 "missing:[$missing] config=$compat versions=$versions compat_check=$is_compat"
+fi
+
+# T3-AC6 – the long-running service decodes all CDC topics (in-network), no ERROR/Traceback in its log
+svc_counts=$($COMPOSE logs --no-log-prefix consumer 2>/dev/null | grep -oE '^shop\.public\.[a-z]+' | sort | uniq -c \
+    | awk '{print $2 ":" $1}' | tr '\n' ' ')
+svc_err=$($COMPOSE logs consumer 2>/dev/null | grep -cE ' ERROR |Traceback')
+svc_state=$($COMPOSE ps consumer 2>/dev/null | tail -n +2 | grep -oE '\((healthy|unhealthy|health: starting)\)')
+ac6_ok=1
+for t in $T3_TOPICS; do printf '%s' "$svc_counts" | grep -qE "(^| )$t:[1-9]" || ac6_ok=0; done
+if [ "$ac6_ok" = 1 ] && [ "$svc_err" = 0 ] && [ "$svc_state" = "(healthy)" ]; then
+    pass T3-AC6 "service $svc_state printed: $svc_counts| ERROR/Traceback lines: $svc_err"
+else
+    fail T3-AC6 "service state=${svc_state:-<not running>} printed: [$svc_counts] ERROR/Traceback lines: $svc_err"
+fi
+
+# T3-AC7 – completeness of a from-beginning read: log start .. end offset, no gaps, no duplicates, only CDC topics.
+# End offsets E are taken BEFORE the read, so last + 1 >= E holds even while the simulator keeps writing.
+ends=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -1 2>/dev/null)
+starts=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -2 2>/dev/null)
+CONSUME >"$TMP/t3.jsonl" 2>"$TMP/t3.err"; t3_rc=$?
+JSTAT <"$TMP/t3.jsonl" >"$TMP/t3.stat"
+t3_summary=$(grep -m1 -o 'summary consumed=.*' "$TMP/t3.err")
+out_topics=$(cut -d' ' -f1 "$TMP/t3.stat" | tr '\n' ' ')
+adhoc=$(KCLI kafka-consumer-groups.sh --list 2>/dev/null | grep -c '\.adhoc$')
+ac7_ok=1; ac7_msg=""
+[ "$t3_rc" = 0 ] || ac7_ok=0
+[ "$out_topics" = "$T3_TOPICS " ] || ac7_ok=0
+printf '%s' "$t3_summary" | grep -q ' errors=0 ' || ac7_ok=0
+[ "$adhoc" = 0 ] || ac7_ok=0
+for t in $T3_TOPICS; do
+    line=$(grep "^$t " "$TMP/t3.stat")
+    e=$(offset_of "$ends" "$t"); ls=$(offset_of "$starts" "$t")
+    first=$(jstatval "$line" first); last=$(jstatval "$line" last)
+    gaps=$(jstatval "$line" gaps); dups=$(jstatval "$line" dups)
+    if [ -n "$line" ] && [ "$first" = "${ls:-x}" ] && [ "$gaps" = 0 ] && [ "$dups" = 0 ] \
+       && [ "$((last + 1))" -ge "${e:-999999999}" ] 2>/dev/null; then
+        ac7_msg="$ac7_msg $t:first=$first,last=$last,end=$e"
+    else
+        ac7_ok=0; ac7_msg="$ac7_msg $t:[first=$first start=$ls last=$last end=$e gaps=$gaps dups=$dups]"
+    fi
+done
+if [ "$ac7_ok" = 1 ]; then
+    pass T3-AC7 "rc=$t3_rc gaps=0 dups=0$ac7_msg | adhoc_groups=0 | $t3_summary"
+else
+    fail T3-AC7 "rc=$t3_rc topics=[$out_topics] adhoc_groups=$adhoc$ac7_msg | ${t3_summary:-<no summary>} | stderr: $(grep -v ' INFO ' "$TMP/t3.err" | head -n 3 | tr '\n' ' ' | cut -c1-300)"
+fi
+
+# T3-AC8 – fidelity of the decoded values (contract E5/E6), same read as T3-AC7. The Task 2 fixture of this run
+# guarantees c/u/d on customers and products.
+ac8_ok=1; ac8_msg=""
+for t in $T3_TOPICS; do
+    line=$(grep "^$t " "$TMP/t3.stat")
+    for op in r c u d; do [ "$(jstatval "$line" "$op")" -gt 0 ] 2>/dev/null || ac8_ok=0; done
+    for k in invariant_violations union_wrapped bad_decimals bad_keys; do
+        [ "$(jstatval "$line" "$k")" = 0 ] || ac8_ok=0
+    done
+    ac8_msg="$ac8_msg | $(printf '%s' "$line" | sed 's/ latency_p95_ms=.*//')"
+done
+if [ "$ac8_ok" = 1 ]; then
+    pass T3-AC8 "r/c/u/d > 0, all counters 0$ac8_msg"
+else
+    fail T3-AC8 "need r,c,u,d > 0 and invariant_violations/union_wrapped/bad_decimals/bad_keys = 0$ac8_msg"
+fi
+
+# T3-AC11 – end-to-end freshness PG commit -> printed, over new events only: a throwaway group starting at
+# `latest`, stopped by CONSUMER_MAX_SECONDS (clean exit, no `timeout` kill). The group is deleted afterwards,
+# otherwise `--list` collects one group per run for 7 days (ADR 0003 section 3).
+T3_LAT_SEC="${SMOKE_T3_LATENCY_SEC:-90}"
+lat_group="t3-latency-$$-$RANDOM"
+T0_T3=$(date -u +%s%3N)
+$COMPOSE run --rm --no-deps -T -e CONSUMER_OUTPUT=json -e CONSUMER_MAX_SECONDS="$T3_LAT_SEC" \
+    -e CONSUMER_AUTO_OFFSET_RESET=latest -e CONSUMER_GROUP_ID="$lat_group" consumer >"$TMP/lat.jsonl" 2>"$TMP/lat.err"
+lat_rc=$?
+deleted=0
+for _ in 1 2 3 4 5; do
+    if KCLI kafka-consumer-groups.sh --delete --group "$lat_group" >/dev/null 2>&1; then deleted=1; break; fi
+    # Already gone (never committed) also counts; otherwise wait for the coordinator to see the group empty.
+    KCLI kafka-consumer-groups.sh --list 2>/dev/null | grep -qx "$lat_group" || { deleted=1; break; }
+    sleep 3
+done
+lline=$(JSTAT "$T0_T3" <"$TMP/lat.jsonl" | grep '^shop.public.orders ')
+lat_n=$(jstatval "$lline" latency_n); lat_p95=$(jstatval "$lline" latency_p95_ms)
+if [ "$lat_rc" = 0 ] && [ "${lat_n:-0}" -ge "$AC11_MIN_EVENTS" ] 2>/dev/null && [ "$lat_p95" != None ] \
+   && [ "$lat_p95" -le 5000 ] && [ "$deleted" = 1 ]; then
+    pass T3-AC11 "latency_p95_ms=$lat_p95 (<= 5000) over $lat_n orders events in ${T3_LAT_SEC}s; group $lat_group deleted"
+else
+    fail T3-AC11 "rc=$lat_rc latency_p95_ms=$lat_p95 latency_n=${lat_n:-0} (need >= $AC11_MIN_EVENTS, <= 5000 ms) group_deleted=$deleted"
+fi
+
+# T3-AC20 – resources: peak memory over the whole test (sampler started at the top), explicit consumer limit,
+# no OOM kill anywhere in the project.
+kill "$STATS_PID" 2>/dev/null; STATS_PID=""
+sr_name=$(docker inspect -f '{{.Name}}' "$($COMPOSE ps -q schema-registry)" 2>/dev/null | sed 's|^/||')
+project_prefix="${sr_name%-schema-registry-*}"
+cons_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q consumer)" 2>/dev/null)
+ooms=$(docker inspect -f '{{.Name}}={{.State.OOMKilled}}' $($COMPOSE ps -aq) 2>/dev/null | grep -c '=true$')
+ac20=$(python3 -c '
+import sys, re
+path, sr, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+UNIT = {"B": 1 / 2**20, "KiB": 1 / 1024, "kB": 1 / 1024, "MiB": 1, "MB": 1, "GiB": 1024, "GB": 1024}
+def mib(text):
+    m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", text.strip())
+    return float(m.group(1)) * UNIT.get(m.group(2), 1) if m else 0.0
+sr_pct, sr_mib, cons_mib, samples = 0.0, 0.0, 0.0, 0
+for line in open(path):
+    parts = line.strip().split(";")
+    if len(parts) != 3: continue
+    name, usage, pct = parts
+    if name == sr:
+        samples += 1
+        sr_pct = max(sr_pct, float(pct.rstrip("%") or 0)); sr_mib = max(sr_mib, mib(usage.split("/")[0]))
+    elif name.startswith(prefix + "-consumer-"):  # the service and every `compose run` container
+        cons_mib = max(cons_mib, mib(usage.split("/")[0]))
+print("%.1f %.0f %.1f %d" % (sr_pct, sr_mib, cons_mib, samples))' "$TMP/stats.txt" "$sr_name" "$project_prefix" 2>/dev/null)
+read -r sr_pct sr_mib cons_mib n_samples <<<"${ac20:-0 0 0 0}"
+if [ "${n_samples:-0}" -gt 0 ] && python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 90 and float(sys.argv[2]) < 200 else 1)' "$sr_pct" "$cons_mib" \
+   && [ "${cons_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ]; then
+    pass T3-AC20 "schema-registry peak ${sr_mib}MiB = ${sr_pct}% (< 90%) | consumer peak ${cons_mib}MiB (< 200), mem_limit=$((cons_limit / 1048576))MiB | OOMKilled=0 | $n_samples samples"
+else
+    fail T3-AC20 "schema-registry peak ${sr_mib}MiB = ${sr_pct}% | consumer peak ${cons_mib}MiB mem_limit=${cons_limit:-<none>} | OOMKilled containers=$ooms | samples=${n_samples:-0}"
 fi
 
 echo
