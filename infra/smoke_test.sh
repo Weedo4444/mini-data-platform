@@ -13,6 +13,8 @@
 #   4. Task 3 (spec task-3 AC19, ADR 0003): checks T3-AC2..T3-AC8, T3-AC11, T3-AC20, read with our Python consumer
 #      (`docker compose run consumer`), not with kafka-avro-console-consumer. Labels carry a `T3-` prefix because
 #      the Task 2 checks above use the same AC numbers for different criteria.
+#   5. Task 4 (spec task-4 AC19, ADR 0004): checks T4-AC3..T4-AC6, T4-AC8, T4-AC10, T4-AC17 on the running `spark`
+#      service, read with one-shot `compose run spark` spark-sql containers (never `exec` into the job).
 # It never stops services or resets data (Task 2 AC12-AC18/AC23, Task 3 AC9/AC12-AC15/AC18/AC22 are manual).
 # Throwaway consumer groups (T3-AC11) are deleted again; the on-demand reads use assign() and leave no group.
 # F10 (ADR 0003 section 7): the Java AVRO console tools run as one-shot `compose run --rm --no-deps schema-registry`
@@ -645,6 +647,133 @@ else
     fail T3-AC11 "rc=$lat_rc latency_p95_ms=$lat_p95 latency_n=${lat_n:-0} (need >= $AC11_MIN_EVENTS, <= 5000 ms) group_deleted=$deleted"
 fi
 
+# ==== 5. Task 4 checks (spec task-4 AC19: T4-AC3..T4-AC6, T4-AC8, T4-AC10, T4-AC17; ADR 0004) ======================
+# Read-only against the running `spark` service: one-shot `compose run spark` containers for spark-sql (never `exec`
+# into the job, spec R12). The simulator keeps writing, so completeness (T4-AC4) is checked against end offsets taken
+# BEFORE a wait of > 2 triggers, and the op distribution (T4-AC5) over exactly the offsets the T3-AC7 consumer read.
+info "Task 4 checks (Spark Structured Streaming)"
+
+# ---- spec helpers (docs/specs/task-4.md, block 5), adapted: `docker compose` -> $COMPOSE -------------------------------
+SPARK_SQL() { $COMPOSE run --rm --no-deps -T --entrypoint /opt/spark/bin/spark-sql spark \
+  --master 'local[1]' --driver-memory 512m --conf spark.ui.enabled=false \
+  --conf spark.sql.session.timeZone=UTC -S -e "$1" 2>/dev/null; }
+P() { echo "parquet.\`/data/lake/$1\`"; }
+# ---------------------------------------------------------------------------------------------------------------------
+# Rows of the combined SQL result that start with label $1 (tab-separated), label removed.
+t4rows() { grep -P "^$1\t" "$TMP/t4.tsv" | cut -f2-; }
+
+# T4-AC3 – every query of the design is making progress, and the job log has no error
+t4_counts=$($COMPOSE logs --no-log-prefix spark 2>/dev/null | grep -oE 'progress query=[a-z_0-9]+' | sort | uniq -c \
+    | awk '{sub("query=", "", $3); print $3 ":" $1}' | tr '\n' ' ')
+t4_err=$($COMPOSE logs spark 2>/dev/null | grep -cE ' ERROR |Traceback|StreamingQueryException')
+t4_state=$($COMPOSE ps spark 2>/dev/null | tail -n +2 | grep -oE '\((healthy|unhealthy|health: starting)\)')
+ac3_ok=1
+for q in changes_customers changes_products changes_orders order_flow_1m order_flow_1m_console; do
+    printf '%s' "$t4_counts" | grep -qE "(^| )$q:[1-9]" || ac3_ok=0
+done
+if [ "$ac3_ok" = 1 ] && [ "$t4_err" = 0 ] && [ "$t4_state" = "(healthy)" ]; then
+    pass T4-AC3 "spark $t4_state progress lines: $t4_counts| ERROR/Traceback/StreamingQueryException: $t4_err"
+else
+    fail T4-AC3 "spark state=${t4_state:-<not running>} progress lines: [$t4_counts] ERROR/Traceback/StreamingQueryException: $t4_err"
+fi
+
+# End offsets BEFORE the wait: everything below them must be in the Spark output after > 2 triggers (10 s each).
+t4_ends=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -1 2>/dev/null)
+t4_starts=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -2 2>/dev/null)
+sleep 30
+# Upper offset per topic of the T3-AC7 consumer read (the reference for T4-AC5) + its op counts up to that offset.
+python3 - "$TMP/t3.jsonl" >"$TMP/t4-ref.txt" <<'PY'
+import collections, json, sys
+last, ops = {}, collections.defaultdict(collections.Counter)
+for l in open(sys.argv[1]):
+    if not l.startswith("{"): continue
+    e = json.loads(l); t = e["topic"].rsplit(".", 1)[-1]
+    last[t] = max(last.get(t, -1), e["offset"])
+    if not e.get("tombstone"): ops[t][e["op"]] += 1
+for t in sorted(last):
+    print(t, last[t], " ".join("%s=%d" % kv for kv in sorted(ops[t].items())))
+PY
+qdirs=$($COMPOSE run --rm --no-deps -T --entrypoint sh spark -c \
+    'for t in customers products orders; do [ -d /data/lake/quarantine/$t ] && echo $t; done' 2>/dev/null | tr -d '\r')
+q=""
+for t in $TABLES; do
+    printf '%s\n' "$qdirs" | grep -qx "$t" && q="$q SELECT 'q', '$t', count(*) FROM $(P quarantine/$t);"
+    last=$(awk -v t="$t" '$1 == t {print $2}' "$TMP/t4-ref.txt"); last=${last:--1}
+    q="$q SELECT 'cnt', '$t', count(*), count(DISTINCT kafka_offset), min(kafka_offset), max(kafka_offset) FROM $(P changes/$t);"
+    q="$q SELECT 'ops', '$t', concat_ws(' ', sort_array(collect_list(concat(cdc_op, '=', n)))) FROM (SELECT cdc_op, count(*) n FROM $(P changes/$t) WHERE kafka_offset <= $last GROUP BY cdc_op);"
+    q="$q SELECT 'snap', '$t', count(*) FROM $(P changes/$t) WHERE cdc_is_snapshot <> (cdc_op = 'r');"
+done
+q="$q SELECT 'types_o', typeof(unit_price), typeof(total_amount), typeof(order_ts), typeof(updated_ts), typeof(order_id), typeof(is_gift), typeof(cdc_source_ts) FROM $(P changes/orders) LIMIT 1;"
+q="$q SELECT 'types_p', typeof(weight_kg), typeof(created_ts) FROM $(P changes/products) LIMIT 1;"
+q="$q SELECT 'nulls_o', count(*) FROM $(P changes/orders) WHERE order_ts IS NULL OR updated_ts IS NULL OR unit_price IS NULL OR total_amount IS NULL OR status IS NULL;"
+q="$q SELECT 'nulls_p', count(*) FROM $(P changes/products) WHERE unit_price IS NULL OR weight_kg IS NULL OR created_ts IS NULL;"
+q="$q SELECT 'city', count_if(city IS NULL), count_if(city = '') FROM $(P changes/customers);"
+q="$q SELECT 'trans', coalesce(status_transition, 'NULL'), count(*), min(status_dwell_sec) FROM $(P changes/orders) WHERE cdc_op = 'u' GROUP BY 2 ORDER BY 2;"
+q="$q SELECT 'amount_bad', count(*) FROM $(P changes/orders) WHERE is_amount_ok = false;"
+q="$q SELECT 'purge_bad', count(*) FROM $(P changes/orders) WHERE cdc_op = 'd' AND status <> 'CANCELLED';"
+q="$q SELECT 'fresh', percentile_approx(unix_millis(ingest_ts) - unix_millis(cdc_source_ts), 0.95), count(*) FROM $(P changes/orders) WHERE cdc_source_ts >= timestamp_millis($T0_MS) AND cdc_op <> 'r';"
+SPARK_SQL "$q" >"$TMP/t4.tsv"
+
+# T4-AC4 – completeness: per table count = distinct = max - min + 1 (0 gaps, 0 duplicates), min = log start offset,
+# max + 1 >= end offset taken before the wait; 0 quarantined rows on the CDC topics
+ac4_ok=1; ac4_msg=""
+for t in $TABLES; do
+    read -r n nd mn mx <<<"$(t4rows cnt | awk -F'\t' -v t="$t" '$1 == t {print $2, $3, $4, $5}')"
+    qn=$(t4rows q | awk -F'\t' -v t="$t" '$1 == t {print $2}'); qn=${qn:-0}
+    e=$(offset_of "$t4_ends" "shop.public.$t"); ls=$(offset_of "$t4_starts" "shop.public.$t")
+    if [ -n "${n:-}" ] && [ "$n" = "$nd" ] && [ "$n" = "$((mx - mn + 1))" ] && [ "$mn" = "${ls:-x}" ] \
+       && [ "$((mx + 1))" -ge "${e:-999999999}" ] && [ "$qn" = 0 ] 2>/dev/null; then
+        ac4_msg="$ac4_msg $t:n=$n,offsets=$mn..$mx,end=$e,quarantine=$qn"
+    else
+        ac4_ok=0; ac4_msg="$ac4_msg $t:[n=${n:-} distinct=${nd:-} min=${mn:-} (log start $ls) max=${mx:-} end=$e quarantine=$qn]"
+    fi
+done
+if [ "$ac4_ok" = 1 ]; then pass T4-AC4 "0 gaps, 0 duplicates, 0 quarantined:$ac4_msg"; else fail T4-AC4 "$ac4_msg"; fi
+
+# T4-AC5 – unwrap: op distribution per table = the reference consumer over the same offsets; cdc_is_snapshot only on r
+ac5_ok=1; ac5_msg=""
+for t in $TABLES; do
+    ref=$(awk -v t="$t" '$1 == t {$1 = ""; $2 = ""; sub(/^  /, ""); print}' "$TMP/t4-ref.txt")
+    got=$(t4rows ops | awk -F'\t' -v t="$t" '$1 == t {print $2}')
+    snap=$(t4rows snap | awk -F'\t' -v t="$t" '$1 == t {print $2}')
+    if [ -n "$ref" ] && [ "$ref" = "$got" ] && [ "$snap" = 0 ]; then
+        ac5_msg="$ac5_msg | $t: $got"
+    else
+        ac5_ok=0; ac5_msg="$ac5_msg | $t: spark=[$got] consumer=[$ref] snapshot_flag_mismatch=$snap"
+    fi
+done
+if [ "$ac5_ok" = 1 ]; then pass T4-AC5 "op counts = consumer reference, cdc_is_snapshot only on r$ac5_msg"; else fail T4-AC5 "$ac5_msg"; fi
+
+# T4-AC6 – types, no nulls in NOT NULL columns (variable-fraction timestamps parsed), city nulls kept as null
+types_o=$(t4rows types_o | tr '\t' ' '); types_p=$(t4rows types_p | tr '\t' ' ')
+nulls_o=$(t4rows nulls_o); nulls_p=$(t4rows nulls_p); city=$(t4rows city | tr '\t' ' ')
+if [ "$types_o" = "decimal(10,2) decimal(10,2) timestamp timestamp int boolean timestamp" ] \
+   && [ "$types_p" = "decimal(10,3) timestamp" ] && [ "$nulls_o" = 0 ] && [ "$nulls_p" = 0 ] \
+   && printf '%s' "$city" | grep -qE '^[1-9][0-9]* 0$'; then
+    pass T4-AC6 "orders: $types_o | products: $types_p | NOT NULL violations 0/0 | customers city null=${city% *} empty=${city#* }"
+else
+    fail T4-AC6 "orders: [$types_o] products: [$types_p] nulls orders=$nulls_o products=$nulls_p city(null empty)=[$city]"
+fi
+
+# T4-AC8 – enrichment: only the five lifecycle transitions, no u without transition, dwell >= 0, amounts consistent,
+# a purge carries the CANCELLED before image
+trans=$(t4rows trans | awk -F'\t' '{printf "%s=%s(min %s) ", $1, $2, $3}')
+bad_trans=$(t4rows trans | awk -F'\t' '$1 !~ /^(NEW->CANCELLED|NEW->PAID|PAID->CANCELLED|PAID->SHIPPED|SHIPPED->DELIVERED)$/ || $3 < 0' | wc -l)
+amount_bad=$(t4rows amount_bad); purge_bad=$(t4rows purge_bad)
+if [ -n "$trans" ] && [ "$bad_trans" = 0 ] && [ "$amount_bad" = 0 ] && [ "$purge_bad" = 0 ]; then
+    pass T4-AC8 "transitions: $trans| is_amount_ok=false: 0 | purge not CANCELLED: 0"
+else
+    fail T4-AC8 "transitions: [$trans] unexpected/negative: $bad_trans | is_amount_ok=false: $amount_bad | purge not CANCELLED: $purge_bad"
+fi
+
+# T4-AC10 – end-to-end freshness PG commit -> change row (ingest_ts = batch time), orders events committed since T0
+read -r f_p95 f_n <<<"$(t4rows fresh | tr '\t' ' ')"
+if [ "${f_n:-0}" -ge "${SMOKE_AC11_MIN_EVENTS:-20}" ] 2>/dev/null && [ "${f_p95:-999999}" -le 30000 ] 2>/dev/null; then
+    pass T4-AC10 "p95 commit -> change row = ${f_p95} ms (<= 30000) over $f_n orders events since T0"
+else
+    fail T4-AC10 "p95=${f_p95:-<none>} ms over ${f_n:-0} orders events since T0 (need >= ${SMOKE_AC11_MIN_EVENTS:-20} events, <= 30000 ms)"
+fi
+
 # T3-AC20 – resources: peak memory over the whole test (sampler started at the top), explicit consumer limit,
 # no OOM kill anywhere in the project.
 stop_sampler
@@ -676,6 +805,36 @@ if [ "${n_samples:-0}" -gt 0 ] && python3 -c 'import sys; sys.exit(0 if float(sy
     pass T3-AC20 "schema-registry peak ${sr_mib}MiB = ${sr_pct}% (< 90%) | consumer peak ${cons_mib}MiB (< 200), mem_limit=$((cons_limit / 1048576))MiB | OOMKilled=0 | $n_samples samples"
 else
     fail T3-AC20 "schema-registry peak ${sr_mib}MiB = ${sr_pct}% | consumer peak ${cons_mib}MiB mem_limit=${cons_limit:-<none>} | OOMKilled containers=$ooms | samples=${n_samples:-0}"
+fi
+
+# T4-AC17 – resources: spark peak < 90 % of its explicit mem_limit, whole-stack peak (sum of per-container peaks of
+# the project's long-running services) <= 6 GiB, no OOM kill (sampler data of the whole test run)
+spark_name=$(docker inspect -f '{{.Name}}' "$($COMPOSE ps -q spark)" 2>/dev/null | sed 's|^/||')
+spark_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q spark)" 2>/dev/null)
+ac17=$(python3 -c '
+import sys, re, collections
+path, spark, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+UNIT = {"B": 1 / 2**20, "KiB": 1 / 1024, "kB": 1 / 1024, "MiB": 1, "MB": 1, "GiB": 1024, "GB": 1024}
+def mib(text):
+    m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", text.strip())
+    return float(m.group(1)) * UNIT.get(m.group(2), 1) if m else 0.0
+peak, pct = collections.defaultdict(float), 0.0
+for line in open(path):
+    parts = line.strip().split(";")
+    if len(parts) != 3 or not parts[0].startswith(prefix + "-"): continue
+    name, usage, p = parts
+    peak[name] = max(peak[name], mib(usage.split("/")[0]))
+    if name == spark: pct = max(pct, float(p.rstrip("%") or 0))
+# Services only (name-<service>-<n>); one-shot `compose run` containers come and go and are not part of the stack.
+svc = {n: v for n, v in peak.items() if re.fullmatch(re.escape(prefix) + r"-[a-z-]+-[0-9]+", n)}
+print("%.1f %.0f %.0f %d" % (pct, peak.get(spark, 0), sum(svc.values()), len(svc)))' \
+    "$TMP/stats.txt" "$spark_name" "${spark_name%-spark-*}" 2>/dev/null)
+read -r sp_pct sp_mib stack_mib n_svc <<<"${ac17:-0 0 0 0}"
+if [ "${spark_limit:-0}" -gt 0 ] && [ "${sp_mib%.*}" -gt 0 ] && python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 90 and float(sys.argv[2]) <= 6144 else 1)' "$sp_pct" "$stack_mib" \
+   && [ "$ooms" = 0 ]; then
+    pass T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% of mem_limit $((spark_limit / 1048576))MiB (< 90%) | stack peak ${stack_mib}MiB over $n_svc services (<= 6144) | OOMKilled=0"
+else
+    fail T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% mem_limit=${spark_limit:-<none>} | stack peak ${stack_mib}MiB over $n_svc services | OOMKilled containers=$ooms"
 fi
 
 echo

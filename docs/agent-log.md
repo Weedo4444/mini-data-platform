@@ -231,3 +231,45 @@ Format:
 - What I did: The Head of Data approved Design (ADR 0004 APPROVED, data model S1–S13). As a trivial edit, I added the architect's non-blocking notes to the spec as an addendum. Then I started Build in parallel (disjoint files per ADR 0004 §10).
 - Problems / fixes: none.
 - Handover to: data-engineer + devops-engineer.
+
+## 2026-11-26 devops-engineer – task 4 (Build – platform)
+- What I did: Stage 4 Build – platform, per ADR 0004 §1, §6–§10. Wrote `spark/Dockerfile` (multi-stage: `curlimages/curl:8.23.0` fetch stage reads `spark/jars.lock`, `sha256sum -c`, count = 5, checks `KafkaSourceProvider.class` / `AvroDataToCatalyst.class`; runtime `FROM spark:3.5.9-scala2.12-java17-python3-ubuntu`, jars into `/opt/spark/jars/`, contract env, `/data` + `/tmp/spark-health` owned by 185, `USER 185`, tini → `python3 -m app`, HEALTHCHECK), `spark/jars.lock` (re-verified the 5 SHA-256 myself against Maven `.sha1`: all match the ADR), `spark/conf/spark-defaults.conf`, `spark/conf/log4j2.properties`, `spark/.dockerignore`. Added the `spark` service + `spark_data` volume to `docker-compose.yml` (ADR §9 block), Makefile targets `spark-logs`, `spark-test`, `spark-sql`, `spark-reset`, `test-ac13`, the `.env.example` Spark block and the README Task 4 section (run, watch, read output, reset, runbook; deploy prerequisites, RAM, port 4040, commands table). Task 4 box not ticked (release does that).
+- Verified: `docker compose config -q` OK; image builds; a tampered hash fails the build (`1 of 5 computed checksums did NOT match`); in the image the 5 jars have the lock's hashes, Python 3.10.12, Java 17.0.21.1, pyspark 3.5.9, `/data` in a fresh volume owned by `spark`. `make spark-sql` read all 4416 messages of `shop.public.orders` through the baked Kafka source (`USING kafka`, magic byte `00`), session and JVM TZ UTC. PySpark `to_avro`/`from_avro` round trip and Parquet write OK. Stub-app image (scratch context, not in the repo): tini PID 1, SIGTERM reaches Python, exit 0, healthcheck healthy. The `spark-reset` delete step clears lake/checkpoints/t4test as uid 185. `make spark-test`, `make test`, `make test-ac13` and a real `up -d spark` wait for the data-engineer's code.
+- Problems / fixes: (1) The Hive-enabled image makes `spark-sql` create `metastore_db`/`derby.log`/`spark-warehouse` in the CWD `/opt/spark-app` (root-owned) → `-Dderby.system.home=/tmp/spark-derby` and `spark.sql.warehouse.dir=/tmp/spark-warehouse` in `spark-defaults.conf`. (2) PySpark starts the JVM as `pyspark-shell`, so Spark drew the `\r` stage progress bar into the job's stderr → `spark.ui.showConsoleProgress=false`. (3) spark-sql printed 5 Hive/Derby WARNs per run → HiveConf/ObjectStore loggers at ERROR; stderr now shows only real errors, so `make spark-sql` keeps stderr (unlike the spec `SQL()` helper). (4) A query with backticks breaks if pasted as `$(Q)` into the recipe (command substitution) → the recipe reads `"$$Q"` from the environment. (5) The base image sets `LC_ALL=en_US.UTF-8`, which beats `LANG` → also set `LC_ALL=C.UTF-8`. `.env` not read, nothing committed.
+- Handover to: orchestrator → data-engineer (whoever finishes last runs AC1/AC14 with the real app), then code-reviewer.
+
+## 2026-11-26 data-engineer – task 4 (Build – pipelines)
+- What I did: Stage 4 Build – pipelines, per ADR 0004 §3–§6, §10 and the model S1–S13 (+ addendum). Wrote the package `spark/app` (run as `python3 -m app`, Python 3.10, stdlib + pyspark only):
+  - `config` (ADR §8 names, empty = unset, exit 2 naming the variable);
+  - `registry` (urllib; start-up waits for subjects and retries forever, runtime id lookup with 5 retries);
+  - `decode` (5-byte header, a PERMISSIVE `from_avro` branch per writer id, reader = latest version, non-envelope ids classified at build time);
+  - `typemap` (S5, the only place for decimal scale and NOT NULL);
+  - `transform` (typed images, S7 reason key in the binding order, S8 enrichment, S3/S4/S6 column order, `ingest_ts` in the plan);
+  - `aggregate` (S9 chain);
+  - `writer` (the one path/format/mode map);
+  - `job` (5 queries, one checkpoint each; foreachBatch handlers that resolve unknown ids before any write and log the S10 lines; orders-only console);
+  - `listener` + `healthcheck` (per-query heartbeats on progress/idle);
+  - `main` (SR wait, SIGTERM drain with order-flow queries first, exit codes 0/1/2, availableNow mode).
+
+  Also wrote 25 offline `unittest`s (`to_avro` + header frames, live orders schema fixture), `spark/README.md`, `infra/t4_ac13.sh`, and the `T4-` section in `infra/smoke_test.sh` (T4-AC3/4/5/6/8/10/17).
+- Verified live: `make spark-test` 25/25 OK. `make test-ac13` PASS (rc=0, ids A=6/B=11, note NULL/NULL/x, µs kept, 1 `magic_byte`, tombstones=1, cleanup complete). `make test`: all Task 2/3 lines plus T4-AC3/4/5/6/8/10 PASS; T4-AC17 FAIL (see below). Manual checks:
+  - AC2: UI on 127.0.0.1:4040, app `mini-data-platform-cdc-stream`.
+  - AC4 after a graceful restart, a SIGKILL and a Kafka+SR restart: 0 gaps, 0 duplicates, 0 quarantine.
+  - AC7: count/sum/µs checksum/status mix identical to PG.
+  - AC9: 2 windows identical to JFLOW.
+  - AC11: stop in 3 s, exit 0, batch ids continue, backlog 64.
+  - AC12: compose start, 0 gaps.
+  - AC16: rc=2, no hardcoded addresses or paths.
+  - AC20: RestartCount 0.
+  - AC21: `make spark-reset`, start from an empty lake.
+  - AC22: 0 PII hits.
+  - AC23: empty diff.
+- Problems / fixes:
+  1. Whole-stage codegen of the wide decode/validate projection exceeded the JVM 64 KB method limit, so Spark logged a WARN with a plan dump and a stack trace per batch. Restructured it into staged projections (typed images once, one S7 reason key, text derived from the key), which was still too big, so I set `spark.sql.codegen.wholeStage=false` in the session conf. Expression codegen stays on.
+  2. The first live start failed `order_flow_1m` with `assertion failed: Invalid batch`: the file source started on an empty dir, and the first file brought an `ingest_date=` partition. ADR P5 said this works; live it doesn't. Added `ingest_date` to the source schema, added a regression test, and reset outputs + checkpoints together.
+  3. My first AC3 smoke parser read the wrong awk field. Fixed.
+  4. I wrote the epoch for 2026-11-26 wrong in a test (it pointed to 2025). Fixed.
+  5. Memory, still open (devops/architect): the job's RSS plateaus at 1.75–1.97 GiB of 2 GiB (T4-AC17 96.5 % in run 2). NMT: JVM-tracked 1.40 GB (heap 912 MB, metaspace 154, code 106, GC 100), plus about 470 MB of untracked native memory (glibc arenas, ~300 threads). An A/B test with `MALLOC_ARENA_MAX=2` saved 300–400 MB. That is a request to devops.
+
+  `.env` not read, nothing committed.
+- Handover to: orchestrator → devops-engineer (MALLOC_ARENA_MAX request, re-run T4-AC17), data-architect (ADR notes: wholeStage off, P5 correction, memory estimate), then code-reviewer.

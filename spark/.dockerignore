@@ -1,0 +1,11 @@
+# Build context = spark/. The image needs only jars.lock, conf/, app/ and tests/ (tests stay in: `make spark-test`).
+# Docs and build files are excluded so editing them never triggers a rebuild; Python caches never enter the image.
+README.md
+Dockerfile
+.dockerignore
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/.mypy_cache/
+.venv/
+venv/
