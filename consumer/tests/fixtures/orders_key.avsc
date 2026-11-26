@@ -1,0 +1,12 @@
+{
+ "type": "record",
+ "name": "Key",
+ "namespace": "shop.public.orders",
+ "fields": [
+  {
+   "name": "order_id",
+   "type": "int"
+  }
+ ],
+ "connect.name": "shop.public.orders.Key"
+}
