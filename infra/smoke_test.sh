@@ -927,8 +927,10 @@ q="$q SELECT 'created', count(DISTINCT order_id) FROM $(D bronze/orders) WHERE c
 q="$q SELECT 'agg', sum(orders_cnt), sum(cancelled_cnt), sum(revenue_amount) FROM $(D gold/agg_daily_sales);"
 q="$q SELECT 'factk', count(*), sum(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), sum(revenue_amount), count_if(is_purged), count_if(NOT is_purged) FROM $(D gold/fact_orders);"
 q="$q SELECT 'rate_type', typeof(cancellation_rate) FROM $(D gold/agg_daily_sales) LIMIT 1;"
-q="$q SELECT 'day_agg', order_date_key, orders_cnt, cancelled_cnt, cancellation_rate, revenue_amount FROM $(D gold/agg_daily_sales) ORDER BY 1 DESC LIMIT 1;"
-q="$q SELECT 'day_fact', order_date_key, count(*), count_if(status = 'CANCELLED'), cast(round(cast(count_if(status = 'CANCELLED') AS decimal(20,0)) / count(*), 4) AS decimal(5,4)), sum(revenue_amount) FROM $(D gold/fact_orders) GROUP BY 1 ORDER BY 1 DESC LIMIT 1;"
+# Positional refs start at 2 here: column 1 is the row label, so `GROUP BY 1` / `ORDER BY 1` would group/sort by the
+# constant label (no newest day, and a GROUP BY error on the fact query).
+q="$q SELECT 'day_agg', order_date_key, orders_cnt, cancelled_cnt, cancellation_rate, revenue_amount FROM $(D gold/agg_daily_sales) ORDER BY 2 DESC LIMIT 1;"
+q="$q SELECT 'day_fact', order_date_key, count(*), count_if(status = 'CANCELLED'), cast(round(cast(count_if(status = 'CANCELLED') AS decimal(20,0)) / count(*), 4) AS decimal(5,4)), sum(revenue_amount) FROM $(D gold/fact_orders) GROUP BY 2 ORDER BY 2 DESC LIMIT 1;"
 SPARK_SQL "$q" >"$TMP/t5.tsv"
 
 GOLD_STOPPED=""

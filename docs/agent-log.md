@@ -410,3 +410,77 @@ Format:
   - Not run: anything on s3a/MinIO or Kafka (the integrated stack is devops' in-flight work).
 - Handover to: orchestrator → devops-engineer (integrated run, AC15/AC17/AC21/AC24) → code-reviewer.
 - data-architect build ruling (2026-11-27): APPROVED `spark.databricks.delta.snapshotPartitions 2` in `spark-defaults.conf` (devops owns the file). The key exists in Delta 3.2.1. Measured gold run 15–16 s vs 24–34 s, identical results. Recorded as a Build addendum in ADR 0005 §3.
+
+## 2026-11-27 devops-engineer – task 5 (build: integrated run, MinIO/compose/Makefile/smoke test)
+- What I did (ADR 0005 §1–§4, §6–§10):
+  - I resumed after the interruption (API limit, then a host reboot). I reviewed my WIP files against the ADR and the
+    spec ACs: `infra/minio/*`, `docker-compose.yml`, `Makefile`, `.env.example`, `spark/Dockerfile`, `spark/conf/*`,
+    `spark/jars.lock`, `infra/smoke_test.sh`, `infra/t4_ac13.sh`, `infra/lake_optimize.py` and `README.md`. All of them
+    were complete: no truncated edit, every F11 target present, and compose, Makefile, README and the smoke test agree.
+    The snapshotPartitions build addendum was already in `spark-defaults.conf`.
+  - Removed my dev-probe leftovers: compose project `t5dev` (2 containers, network `t5dev_platform`, volumes
+    `t5dev_minio_data` and `t5dev_kafka_data`). Removed `mini-data-platform_spark_data` as the documented upgrade step
+    (`down -v` no longer covers it, because compose dropped it). The old dev image IDs had already been replaced by
+    the rebuild.
+  - Clean start: `docker compose down -v && docker compose up -d --build`.
+- Evidence (commands + key output):
+  - Clean start (AC17), times after `down -v` at 22:53:37Z:
+    - `up` returned at +35 s (warm cache); `minio-init` printed `ok bucket=lake spark_user=… policy=lake-rw`.
+    - Spark created 6 Delta tables, then the first bronze + silver batch arrived at +58 s.
+    - The first gold run was `WARNING … status=skipped reason=missing_source`. The next run started 60 s later, and
+      `gold run status=ok … fact_orders:130` came at +98 s.
+    - All services healthy; RestartCount spark/gold = 0.
+    - A second `docker compose up -d` gave `minio-init` Exited (0) with `bucket lake already exists`.
+  - Image identity: `docker compose images spark gold` → one image ID (30c9213340d6). The app/tests/conf sha256 inside
+    the image = the repo.
+  - AC2: jars `delta-spark_2.12-3.2.1`, `delta-storage-3.2.1`, `hadoop-aws-3.3.4` (= `hadoop-client-api-3.3.4`),
+    `aws-java-sdk-bundle-1.12.262`; lock count 9.
+  - AC3: 127.0.0.1:9000/9001; codes 200/200/200.
+  - AC5: `spark_data` count 0; volumes `pg_data minio_data kafka_data`; the start line shows
+    `lake_root=s3a://lake checkpoint_root=s3a://lake/_checkpoints format=delta`.
+  - `make spark-test` in the new image: **Ran 78 tests … OK**.
+  - `make test` run 1 (clean stack): all PASS except T5-AC12 (smoke-test bug, fixed below) and T5-AC22 (env, see
+    Problems). Run 2 (after the AC15/AC15b kills): **36/37 PASS**. T5-AC7 bronze = Kafka exactly (orders n=1671,
+    offsets 0..1670, end 1671). T5-AC9 silver = PG (462 orders, exact sums, µs checksum). T5-AC11 and T5-AC12 PASS.
+    T5-AC21: spark 72.8 %, minio 49.5 %, gold 60.0 %, simultaneous max 4456 MiB (4402 MiB while a gold run was
+    active, 13 gold-active samples), OOMKilled 0. Only T5-AC22 FAILs.
+  - AC15: `stop spark`, 120 s backlog, `start`, then `kill -s KILL` ~1 s after the first silver lines. The checkpoints
+    showed `changes_customers` offsets 34 / commits 33 and `changes_orders` 75 / 74, i.e. **two batches in flight**.
+    After `start`: 0 WARNING/ERROR, batches 34/75 replayed. `_delta_log` txn actions: bronze/orders 84, silver/orders
+    85, agg_order_flow_1m 14, **0 duplicated**. Windows twice in agg_order_flow_1m without DISTINCT: 0. Smoke run 2
+    then gave 0 gaps and 0 duplicates. Bronze history = WRITE only. No "duplicate batch skipped" WARNING appeared, so
+    the kill most likely landed before the replayed batch's bronze commit; the txn-skip path itself is proven by the
+    AC23 unit test.
+  - AC15b: `make gold &`, then `docker kill` of the one-shot ~4 s after `gold run start`. Every gold table was still
+    readable at a committed version. The next two `make gold` runs on a quiet silver were **identical** (fact 389 /
+    26381.76 / purged 30, agg 52 days, dims 61/41/1461).
+  - Second AC15b case, side effect of `make gold` stopping the service mid-run: the service run was SIGTERMed after
+    writing the dims and before fact. It logged `status=failed error=Py4JError`, and the next run was ok.
+  - AC24 (`make test-ac13`): `PASS AC13 A=6 B=9`, `note` NULL/NULL/x via mergeSchema, 1 `magic_byte` row,
+    tombstones=1. Cleanup left 0 topics, 0 subjects and 0 objects under `lake/t5test/`.
+- Problems / mistakes and how they were fixed:
+  - (1) T5-AC12 FAIL `day agg=[20251001 …] fact=[]` was my smoke-test bug. Column 1 of each labelled row is the
+    literal label, so `ORDER BY 1` / `GROUP BY 1` sorted and grouped by a constant (no newest day; a GROUP BY error
+    on fact). Fixed to `ORDER BY 2` / `GROUP BY 2` with a comment, checked by hand (`20261127 164 21 0.1280 13140.54`
+    on both), and it PASSes in run 2.
+  - (2) T5-AC22 FAIL `root_secret: git_files=1`. The `MINIO_ROOT_PASSWORD` in `.env` equals the `.env.example`
+    placeholder (file name found with `git grep -l`; the value was never printed). The check works as designed. It
+    needs the human to set their own value; this is not a code fix.
+  - (3) My first waits for `make test-ac13` matched the script's own `rc=0` line; I switched to waiting on the last line.
+  - (4) Reboot robustness: the old Task 4 `spark` crash-looped after the hard reboot with `Incomplete log file`
+    `file:/data/checkpoints/changes_customers/offsets/359`. The local checkpoint file was written but not flushed to
+    disk. Task 5 removes that failure mode in its known form. Checkpoints and `_delta_log` are now S3 objects, and an
+    object becomes visible only after a complete PUT, so a truncated offsets/commit file cannot appear. The risk is not
+    zero, though: if the host crashes before MinIO's data reaches the disk, a recently acknowledged object (the latest
+    offsets/commit file or Delta commit) could be missing. Spark then re-plans that batch, and the txn appId/version
+    keeps the Delta writes exactly-once. I did not test a reboot in this run.
+  - `.env` was not read and not changed; nothing was committed or pushed.
+- Handover to: orchestrator → Head of Data (set a non-placeholder `MINIO_ROOT_PASSWORD` in `.env`; it takes effect
+  with a clean start), then code-reviewer. Non-blocking for the data-engineer: an interrupted gold run (SIGTERM from
+  `make gold` / `stop gold`) logs ERROR plus a Py4J stack trace; it could be a single `status=failed
+  error=Interrupted` line.
+
+## 2026-11-28 orchestrator – task 5 (resume after interruption)
+- What I did: The Build was interrupted (API limit + host reboot). I saved the working tree as local commit `42715d4` "WIP Task 5 build (interrupted)". I appended `SPARK_S3_ACCESS_KEY` / `SPARK_S3_SECRET_KEY` (random 32-hex secret) to `.env` with `>>`, without reading it, and `docker compose config --quiet` passed. I compared the tree with the spec/ADR 0005 and found the data-engineer done (78/78 tests, logged), and the devops-engineer's files written but never run end to end, with no log entry. I resumed the devops-engineer for the integrated run.
+- Problems / fixes: After the reboot, the old Task 4 `spark` crash-looped on a half-written local checkpoint (`offsets/359 Incomplete log file`). The Task 5 clean start (checkpoints in MinIO, `spark_data` removed) replaced it. T5-AC22 fails only because `.env` still has the `.env.example` placeholder for `MINIO_ROOT_PASSWORD`, which the Head of Data has to change.
+- Handover to: Head of Data (set `MINIO_ROOT_PASSWORD`), then code-reviewer.

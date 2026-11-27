@@ -420,7 +420,10 @@ Neither appears in a Spark conf, the Spark UI or a log line.
 **Runbook.**
 - **Force a gold run now:** `make gold` – stops the `gold` service, runs one batch as a one-shot container, always
   starts the service again; exit code 0 = ok or skipped (see the WARNING line), 1 = failed. Never run the gold job next
-  to the running service (two writers on one Delta table can silently lose a commit, ADR 0005 section 4).
+  to the running service (two writers on one Delta table can silently lose a commit, ADR 0005 section 4). If the
+  service was in the middle of a run, the stop interrupts it: its log shows `gold run status=failed … error=Py4JError`
+  plus a Java stack trace. This is harmless, because every table stays at its last committed version (some tables may
+  already be one run newer than others) and the one-shot run rewrites all five.
 - **Change the gold interval:** `GOLD_INTERVAL_SEC=600` (and optionally `GOLD_RUN_TIMEOUT_SEC` < interval) in `.env`,
   then `docker compose up -d gold`.
 - **Restart MinIO:** `docker compose restart minio` – the data stays on `minio_data`; the streaming job retries or
