@@ -9,7 +9,7 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 - [x] Task 2 – Debezium CDC (Kafka + Schema Registry introduced here) –
   [release report](docs/handovers/task-2-release.md)
 - [x] Task 3 – Kafka + Schema Registry + consumer – [release report](docs/handovers/task-3-release.md)
-- [ ] Task 4 – Spark Structured Streaming
+- [x] Task 4 – Spark Structured Streaming – [release report](docs/handovers/task-4-release.md)
 - [ ] Task 5 – MinIO + Delta Lake
 - [ ] Task 6 – Automation & reliability
 
@@ -58,6 +58,7 @@ subject …` every 30 s and staying healthy meanwhile), then starts its queries 
 `down -v && up -d --build` on a warm build cache (the first build also downloads the images and 31 jars).
 Task 3 release: 6 services healthy, `connect-init` Exited (0) and the connector `RUNNING` 33 s after `down -v`; the consumer printed the
 snapshot of all 3 topics 38 s after `down -v`, with no manual step.
+Task 4 release: `up` returned after 29 s; all 7 long-running services (incl. `spark`) healthy at +29 s, `connect-init` Exited (0) / connector `RUNNING` at +33 s; Spark waited for the subjects, started its 5 queries and wrote the first change rows 42 s after `down -v` (warm build cache; the first build also pulls the ~1.9 GB Spark image).
 Compose refuses to start if `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing (`required variable ... is missing`).
 
 **Check that it works**
@@ -361,6 +362,10 @@ and checkpoints of **all** queries are always reset together: the order-flow que
 - **`WARNING schema registry unreachable (…), retry in <s> s`** / **`waiting for schema registry subject …`** → SR is
   down or the connector has not produced yet; the job waits by itself (`docker compose ps schema-registry`,
   `make cdc-status`). A running job does not need SR unless a new schema id arrives.
+- **`spark` stays `Exited (137)` after `docker compose kill spark`** → Docker treats a kill as a manual stop and does
+  not apply `unless-stopped`: `docker compose start spark`. It resumes from the checkpoints (no data loss; at most the
+  in-flight batch is written twice, see "Delivery"). A crash inside the container (JVM OOM, exit 1/2) is restarted
+  automatically.
 - **Restart loop with exit code 2** and one line naming a variable → invalid setting in `.env` (`SPARK_*`); fix it,
   then `docker compose up -d spark`. Exit code 1 = a query failed (the log names the query and the exception).
 - **`OOMKilled`** (`docker inspect -f '{{.State.OOMKilled}}' $(docker compose ps -q spark)`) → not expected (bounded
