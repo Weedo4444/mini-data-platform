@@ -24,7 +24,7 @@ Task 6._
 **Prerequisites**
 - Docker Engine with the Compose v2 plugin (`docker compose version`), `make` (optional), ~5 GB free RAM for
   Tasks 1–4 (memory limits: kafka 1 GB, connect 1 GB, schema-registry 768 MB, consumer 256 MB, **spark 2 GB**,
-  typically ≈ 1–1.3 GB used; the full stack with MinIO later needs 6–8 GB).
+  typically ≈ 1.2–1.5 GB used; the full stack with MinIO later needs 6–8 GB).
 - Internet access on the first build: `connect/Dockerfile` downloads 31 pinned jars (Confluent AVRO converter) from
   `packages.confluent.io` and Maven Central and checks each SHA-256 from `connect/jars.lock`; `consumer/Dockerfile`
   installs two pinned wheels from PyPI (`confluent-kafka`, `fastavro`); `spark/Dockerfile` pulls the official
@@ -307,8 +307,8 @@ schema of its id from Schema Registry, unwraps the Debezium envelope, casts and 
 | `order_flow_1m_console` | same | console only (live, still-open windows); persists nothing |
 
 Checkpoints: `/data/checkpoints/<query>`. Output and checkpoints share the volume, so they survive `docker compose
-down` and are removed together by `down -v` or `make spark-reset`. Memory: `mem_limit 2g`, driver heap 1 GB
-(`SPARK_DRIVER_MEMORY`), typically 1–1.3 GB used. Note: the Spark image's Python is 3.10 (ADR 0004 exception to the
+down` and are removed together by `down -v` or `make spark-reset`. Memory: `mem_limit 2g`, driver heap 768 MB
+(`SPARK_DRIVER_MEMORY`), glibc `MALLOC_ARENA_MAX=2` (image), typically 1.2–1.5 GB used. Note: the Spark image's Python is 3.10 (ADR 0004 exception to the
 3.11 convention; it applies to `spark/` only).
 
 **Watch it.**
@@ -364,7 +364,7 @@ and checkpoints of **all** queries are always reset together: the order-flow que
 - **Restart loop with exit code 2** and one line naming a variable → invalid setting in `.env` (`SPARK_*`); fix it,
   then `docker compose up -d spark`. Exit code 1 = a query failed (the log names the query and the exception).
 - **`OOMKilled`** (`docker inspect -f '{{.State.OOMKilled}}' $(docker compose ps -q spark)`) → not expected (bounded
-  heap/metaspace/direct memory, < 1.7 GB worst case); report it with `docker stats --no-stream` output. A JVM heap OOM
+  heap/metaspace/direct memory and malloc arenas); report it with `docker stats --no-stream` output. A JVM heap OOM
   exits the container on purpose (`-XX:+ExitOnOutOfMemoryError`) and Docker restarts it.
 - **After `RESET_DATA=true`** (simulator) the change log holds two key generations, exactly like the Kafka topics (see
   "`RESET_DATA` and Kafka"); compare with Postgres only from the generation start, and expect a burst of ~120

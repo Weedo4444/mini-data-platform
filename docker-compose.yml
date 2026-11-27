@@ -327,8 +327,11 @@ services:
       # Fixed for the service: availableNow ends the job with exit 0, and the restart policy would turn that into an
       # endless re-run loop. One-shot runs override it with `compose run -e SPARK_TRIGGER=availableNow`.
       SPARK_TRIGGER: processingTime
-      # Read by Spark's launcher (not by our code). 1 GB heap + bounded metaspace/direct memory fit the 2 GB limit.
-      SPARK_DRIVER_MEMORY: 1g
+      # Read by Spark's launcher (not by our code). 768m, not ADR 0004's 1g: G1 commits the heap up to -Xmx (NMT: 912 MB
+      # committed) while only 420-570 MB is used, and the 2 GB cgroup also has to hold ~300 MB of native thread memory,
+      # metaspace, code cache and the Python driver (T4-AC17: peak < 90 % of mem_limit). A heap OOM exits the JVM
+      # (-XX:+ExitOnOutOfMemoryError) and the restart policy resumes from the checkpoints.
+      SPARK_DRIVER_MEMORY: 768m
       # Presentation / scope: overridable from the shell or .env; empty = code default.
       # Not passed from .env on purpose: SPARK_WINDOW, SPARK_WATERMARK, SPARK_STARTING_OFFSETS,
       # SPARK_MAX_OFFSETS_PER_TRIGGER (they change checkpoint semantics; use `compose run -e` in test runs only).

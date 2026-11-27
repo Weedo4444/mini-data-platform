@@ -42,7 +42,12 @@ COPY --from=fetch --chown=root:root /home/curl_user/jars/ /opt/spark/jars/
 # PYTHONPATH: the image's python3 cannot import pyspark without it; /opt/spark-app makes `python3 -m app` work.
 # LC_ALL is overridden too: the base image sets LC_ALL=en_US.UTF-8, which would win over LANG.
 # TZ=UTC for the Python driver's own clock; the JVM gets -Duser.timezone=UTC in spark-defaults.conf.
-ENV PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/opt/spark-app \
+# MALLOC_ARENA_MAX=2: glibc creates up to 8 x cores malloc arenas, and the driver runs ~300 threads (Kafka clients,
+# Netty, state stores, UI). Their native memory is invisible to the JVM's own limits; NMT showed the JVM at 1.40 GB
+# while the cgroup reached 1.93 GB (T4-AC17 FAIL, 96.5 % of 2g). With 2 arenas usage dropped by ~300 MB (measured
+# side by side). In ENV (not compose) so one-shot runs (tests, spark-sql, AC13) get the same allocator behaviour.
+ENV MALLOC_ARENA_MAX=2 \
+    PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip:/opt/spark-app \
     PYSPARK_PYTHON=python3 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
