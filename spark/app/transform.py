@@ -195,7 +195,8 @@ def _opt(struct: Column, struct_type: StructType, name: str, dtype: DataType) ->
 # ---- S7 validation -----------------------------------------------------------------------------------------------
 # The S7 chain yields ONE reason key "<code>" or "<code>|<detail>"; code and text are derived from it afterwards.
 # Evaluating the chain once (instead of once for the code and once for the text) and reading pre-computed typed
-# columns keeps the generated code under the JVM's 64 KB method limit, so whole-stage codegen stays enabled.
+# columns keeps each generated expression small. Whole-stage codegen is still off (session.py, ADR 0004 A1) because
+# the full decode projection exceeds the JVM's 64 KB method limit as a whole.
 def reason_key(plan: TablePlan) -> Column:
     env = F.col("env")
     op = env["op"]

@@ -788,7 +788,7 @@ window/watermark values, progress line wording, final env names → `data-modele
 
 These architect notes are not blocking. Where they conflict with an earlier line of this spec, they take precedence:
 - **S10:** a fifth query, `order_flow_1m_console` (update mode, console only, Q7 a), with its own checkpoint. For both order-flow queries `input=` counts change rows read from `changes/orders`, not Kafka rows (ADR 0004 MA8).
-- **S7 reason texts:** step 2 is `avro decode error (malformed)`. Step 3 is `schema id <id> not registered under <subject>`.
+- **S7 reason texts:** step 4 (`avro_decode_error`) is `avro decode error (malformed)`. Step 3 (`unknown_schema_id`) has a second text, `schema id <id> not registered under <subject>`, next to `unknown schema id <id>`. *(Corrected 2026-11-27 by the data-architect: this line said "step 2" by mistake; step 2 stays `magic byte <n> != 0`.)*
 - `LAKE_ROOT` and `CHECKPOINT_ROOT` are **required** env variables, with no defaults in code (AC16). MA4 is verified in Spark 3.5.9, so drop its "(verify)" marker.
 - **AC9:** a window is final about 2.5–2.75 min after it ends. If the check is flaky with `T1 = now − 180 s`, use `now − 240 s`. When run after AC12 (hard kill), read the output with `SELECT DISTINCT` (at-least-once, ADR 0004 MA6).
 - **I3:** after a column is added upstream, run `make spark-reset` or read once with `mergeSchema=true` (runbook).

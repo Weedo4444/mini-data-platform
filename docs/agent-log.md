@@ -273,3 +273,13 @@ Format:
 
   `.env` not read, nothing committed.
 - Handover to: orchestrator → devops-engineer (MALLOC_ARENA_MAX request, re-run T4-AC17), data-architect (ADR notes: wholeStage off, P5 correction, memory estimate), then code-reviewer.
+
+## 2026-11-27 data-architect – task 4 (amendments after build)
+- What I did: Added section 14 "Amendments after build (2026-11-27)" to ADR 0004 and accepted all three build deviations. A1: `spark.sql.codegen.wholeStage=false` accepted. Same result as Spark's own fallback, and it stops a ~300-line WARN per batch; expression codegen stays on. A2: the order-flow file-source schema must include `ingest_date`, and the regression test stays. A3: `MALLOC_ARENA_MAX=2` is mandatory; `SPARK_DRIVER_MEMORY=768m` and `ReservedCodeCacheSize=128m` are accepted; `mem_limit` stays 2g, and AC17's measured peak < 1843 MiB (90 %) is the gate. Updated section 4 (schema bullet), section 7 (memory rows + "Memory acceptance"), section 12 (P5 marked invalid) and Consequences. Corrected the spec addendum line: `avro decode error (malformed)` is S7 step 4, not step 2.
+- Problems / mistakes and how they were fixed: two of the build findings were my errors. (1) Probe P5 restarted the query between writes (`availableNow` runs), so it never tested a partition directory appearing while one query runs, which is the clean-start case. Lesson: a probe must reproduce the long-running lifecycle, not repeated restarts. (2) The section 7 memory estimate summed only JVM-tracked pools and missed glibc malloc arenas (~470 MB over ~308 threads). Lesson: size containers from a measured `docker stats` peak (applies to Task 5). (3) The addendum's "step 2" was a mis-transcription of my N-M2 note. Found a stale comment in `spark/app/transform.py` ("whole-stage codegen stays enabled") and logged it as a nit for the data-engineer in A1; I did not touch code, compose or Dockerfile (the devops-engineer is editing them). Nothing committed.
+- Handover to: orchestrator → devops-engineer (apply A3, re-measure AC17 for the release handover), data-engineer (A1 comment nit).
+
+## 2026-11-27 orchestrator – task 4 (build follow-up)
+- What I did: Committed the build in two steps (job and platform). Sent the T4-AC17 memory blocker to the devops-engineer and the three build deviations to the data-architect (ADR 0004 §14 A1–A3, all accepted). I fixed the stale comment in `spark/app/transform.py` myself (architect's A1 nit: it still said whole-stage codegen was enabled).
+- Problems / fixes: Both agents were interrupted by the API usage limit and resumed after the reset with no lost work (the tree was clean).
+- Handover to: devops-engineer (A3 memory fix, AC17 re-run), then code-reviewer.

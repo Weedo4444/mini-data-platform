@@ -293,7 +293,8 @@ pinning the value keeps plans identical across environments. `-Duser.timezone=UT
   - Path: `LAKE_ROOT/changes/orders`. The job `mkdirs` it before starting the queries, because a missing path is
     `PATH_NOT_FOUND` (P4).
   - The explicit schema has only the columns S9 needs: `order_id`, `status`, `status_transition`, `total_amount`,
-    `cdc_op`, `cdc_table`, `cdc_lsn`, `cdc_source_ts`. Spark appends the `ingest_date` partition value; it is ignored.
+    `cdc_op`, `cdc_table`, `cdc_lsn`, `cdc_source_ts` **and the partition column `ingest_date`** (mandatory: without
+    it the query dies on the first partition directory that appears while it runs; amendment A2, section 14).
   - The plan follows S9 exactly: `cdc_op IN ('c','u','d')`, then `withWatermark('cdc_source_ts', $SPARK_WATERMARK)`,
     then `dropDuplicatesWithinWatermark(['cdc_table','order_id','cdc_lsn'])`, then
     `groupBy(window('cdc_source_ts', $SPARK_WINDOW))`.
@@ -413,8 +414,9 @@ pinning the value keeps plans identical across environments. `-Duser.timezone=UT
 | Setting | Value | Where | Why |
 |---|---|---|---|
 | `mem_limit` | `2g` | compose | N4 |
-| Driver heap | `SPARK_DRIVER_MEMORY=1g` | compose env (read by Spark's launcher; **not** in `spark-defaults.conf`, because there it would win over the env and `-e SPARK_DRIVER_MEMORY=512m` overrides in one-shot runs would stop working) | local mode: driver = executor |
-| JVM options | `spark.driver.extraJavaOptions=-Duser.timezone=UTC -XX:+ExitOnOutOfMemoryError -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=256m` | `spark/conf/spark-defaults.conf` | bounded JVM footprint: heap 1024 + metaspace ≤ 256 + direct ≤ 256 + code cache/threads ≈ 150 → worst case ≈ 1.7 GB, plus the Python driver ≈ 80 MB → < 90 % of 2 GB (AC17). Expected steady state 0.9–1.3 GB |
+| Driver heap | `SPARK_DRIVER_MEMORY=1g` at design; **768m allowed** after build (amendment A3) | compose env (read by Spark's launcher; **not** in `spark-defaults.conf`, because there it would win over the env and `-e SPARK_DRIVER_MEMORY=512m` overrides in one-shot runs would stop working) | local mode: driver = executor |
+| JVM options | `spark.driver.extraJavaOptions=-Duser.timezone=UTC -XX:+ExitOnOutOfMemoryError -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=256m` (+ `-XX:ReservedCodeCacheSize=128m` allowed after build, A3) | `spark/conf/spark-defaults.conf` | caps the JVM's tracked memory pools. **The design's "worst case ≈ 1.7 GB" was wrong:** it left out untracked native memory (glibc malloc arenas), which build measured at ≈ 470 MB over ≈ 308 threads, for a peak of 1975 MiB = 96.5 % of 2g. See the next row and A3 |
+| `MALLOC_ARENA_MAX` | `2` (**mandatory**, added after build, A3) | process environment of the service and of every one-shot run of the image (devops chooses Dockerfile `ENV` or compose; the Dockerfile reaches `make spark-sql`/`spark-test`/AC13 too) | glibc creates up to 8 × cores malloc arenas, and with ~300 JVM threads they hold hundreds of MB that no `-XX` flag bounds. A/B test in build: −300 to −400 MB |
 | Cores | `local[2]` (`SPARK_MASTER`) | code default | 5 small queries; batches ≈ 1–2 s per 10 s trigger |
 | `spark.sql.shuffle.partitions` | `2` | code (frozen into the checkpoint) | the default 200 would create 200 state-store partitions per stateful operator (×2 operators ×2 queries), i.e. thousands of tiny state files per batch |
 | `spark.sql.adaptive.enabled` | `false` | code | not supported for streaming anyway; avoids a WARN per query start (P2) |
@@ -423,6 +425,11 @@ pinning the value keeps plans identical across environments. `-Duser.timezone=UT
 | UI | `spark.ui.port=4040`, `spark.ui.retainedJobs=200`, `spark.ui.retainedStages=200`, `spark.ui.retainedTasks=2000`, `spark.sql.ui.retainedExecutions=50`, `spark.sql.streaming.ui.retainedQueries=20`, `spark.sql.streaming.ui.retainedProgressUpdates=100` | `spark-defaults.conf` | a long-running streaming driver otherwise accumulates UI state (about 8 600 batches/day × 5 queries) until the heap is full |
 | `spark.security.credentials.kafka.enabled` | `false` | `spark-defaults.conf` | PLAINTEXT Kafka, no delegation tokens; skips the token-provider probe |
 | App name | `mini-data-platform-cdc-stream` | code | AC2 |
+
+**Memory acceptance (A3):** AC17's measured `spark` peak during `make test` must be < 90 % of `mem_limit` (< 1843 MiB) with
+the settings above. The 2g limit is **not** raised: the stack budget (≤ 6 GB before MinIO) is the constraint. If the peak
+is still ≥ 90 % after `MALLOC_ARENA_MAX=2`, apply `SPARK_DRIVER_MEMORY=768m` and `ReservedCodeCacheSize=128m` (both
+are accepted now and can be applied directly). If it is still over after that, it comes back to the architect.
 
 State store: the default HDFS-backed provider, kept in memory. The dedup state ≈ watermark (2 min) × 60 events/min,
 and the window state is a handful of windows. RocksDB is not needed.
@@ -590,7 +597,7 @@ listed under "Verified versions".
 | P2 | `withWatermark('ts','2 minutes')` → `dropDuplicatesWithinWatermark(['k','lsn'])` → `groupBy(window('ts','1 minute'))` → append, `availableNow`, 3 runs | accepted; final rows `10:00 events=2 new=1`, `10:01 events=1 new=1`; the in-batch duplicate and a re-sent duplicate in a later batch (inside the watermark) were dropped by the dedup state; 10:05 window (open) not emitted |
 | P3 | `pyspark.sql.streaming.StreamingQueryListener` methods | `onQueryStarted`, `onQueryProgress`, `onQueryIdle`, `onQueryTerminated` |
 | P4 | streaming Parquet source on a missing path (explicit schema) | `AnalysisException [PATH_NOT_FOUND]` → the job must `mkdirs` first |
-| P5 | streaming Parquet source on an **empty** dir that later receives `ingest_date=2026-11-26/` and `ingest_date=2026-11-27/` (with and without the partition column in the schema) | both batches read; partition value appended; new partition values picked up |
+| P5 (**invalid**, see A2) | streaming Parquet source on an **empty** dir that later receives `ingest_date=2026-11-26/` and `ingest_date=2026-11-27/` (with and without the partition column in the schema) | both batches read; partition value appended; new partition values picked up. **Flaw:** the probe restarted the query (`availableNow`) between the writes, so each start rediscovered the partitions. It never tested a partition directory appearing while a single query runs, which is the clean-start case and the one that fails (A2) |
 | P6 | `current_timestamp()` in the streaming plan, `foreachBatch` raises after reading, query restarted on the same checkpoint | the re-run of batch 0 saw **the identical** timestamp (`…21:16:32.052`), equal to `batchTimestampMs` in `offsets/0` |
 | P7 | the P2 chain in **update** mode | accepted, correct count (1 after dedup) |
 | P8 | `--network none` without a hosts entry | the JVM fails (`UnknownHostException` for the container hostname). Not relevant in compose (DNS on `platform`), but tests that use `--network none` need `--add-host <hostname>:127.0.0.1` |
@@ -617,6 +624,7 @@ listed under "Verified versions".
   maps one-to-one onto `ingest_batch_id`.
 
 **Harder / watch out:**
+- Memory headroom is small: `MALLOC_ARENA_MAX=2` is required, and AC17 is the guard (A3).
 - Python 3.10 inside Spark vs 3.11 elsewhere: no 3.11-only syntax or stdlib in `spark/`.
 - `ingest_ts` **must** be computed in the streaming plan (section 5). A handler-side timestamp breaks the identical-
   duplicate property.
@@ -642,3 +650,19 @@ Checkpoints are compatible within 3.5.x.
 **Rollback:** the `spark` service is additive. Removing it, the `spark_data` volume, `spark/`, the Makefile targets and
 the `T4-` section restores Task 3. Spark leaves no state in Kafka (no committed groups, no topics) or in Schema
 Registry (read-only).
+
+## 14. Amendments after build (2026-11-27)
+
+The data-engineer and the devops-engineer found three deviations from this ADR during Build. The rest of the ADR is
+updated where noted (sections 4, 7, 12, Consequences). Where an earlier line conflicts with this section, this section
+wins.
+
+| # | Deviation | Ruling | Changed in |
+|---|---|---|---|
+| A1 | **Whole-stage codegen is off:** `spark.sql.codegen.wholeStage=false` in `spark/app/session.py`. The decode/validate/cast/enrich step is one projection with ≈ 90 output fields plus the 11-step S7 chain. Fused, it exceeds the JVM's 64 KB method limit. Spark then falls back to non-fused execution by itself, but logs a WARN with a ≈ 300-line plan and stack trace on every micro-batch. Splitting the projection was not enough | **Accepted.** The result is identical, because the fallback Spark already used is exactly this mode; the setting only removes the per-batch log flood (which would also bury the S10 lines and fill the 30 MB log rotation). Expression-level codegen stays on. At ≈ 60 events/min and ≈ 1–2 s batches, the cost cannot be measured. It is a session-wide setting, so `make spark-test` runs the same way. Revisit if Task 5 volume grows by orders of magnitude (then: split the stage with a `localCheckpoint`/two projections, or raise `spark.sql.codegen.methodSplitThreshold`). **Nit for the data-engineer:** the comment above `reason_key` in `spark/app/transform.py` still says "whole-stage codegen stays enabled"; correct it to match `session.py` | section 7 (this row); code already done |
+| A2 | **Probe P5 was wrong.** On a clean start, `order_flow_1m` started on an empty `changes/orders` directory. Its explicit schema had no `ingest_date`. The first `ingest_date=` directory that appeared while the query ran killed it with `assertion failed: Invalid batch` | **Accepted; architect error acknowledged.** P5 restarted the query between writes, so it never tested a partition appearing mid-query (section 12, P5 marked invalid). Binding now: the order-flow file-source schema **includes** `ingest_date` (`DateType`), and the regression test (start on an empty directory, then write a partition while the same query runs) stays in `spark/tests/`. The Task 5 Delta source keeps its schema in the Delta log, so this class of bug goes away there | section 4 (order-flow schema bullet), section 12 (P5) |
+| A3 | **The memory estimate missed native memory.** Untracked glibc malloc arenas held ≈ 470 MB across ≈ 308 threads. Measured `spark` peak 1975 MiB = 96.5 % of 2g, so AC17 (< 90 %) fails | **Accepted; architect error acknowledged.** The section 7 estimate counted only JVM-tracked pools. Decision: `MALLOC_ARENA_MAX=2` is **mandatory** (A/B: −300 to −400 MB). `SPARK_DRIVER_MEMORY=768m` and `-XX:ReservedCodeCacheSize=128m` are **accepted**: the heap holds tiny state (dedup ≈ 120 keys, a few windows), and with whole-stage codegen off (A1) there is less generated code. `mem_limit` stays 2g. Acceptance = AC17 measured peak < 1843 MiB (90 %); the measured number goes into the release handover. Lesson for Task 5 (MinIO, s3a, Delta add threads and buffers): size from a measured `docker stats` peak, not from a heap sum | section 7 (rows + "Memory acceptance") |
+
+The spec addendum (`docs/specs/task-4.md`, "Addendum after ADR 0004") is corrected: `avro decode error (malformed)`
+is the text of S7 **step 4** (`avro_decode_error`), not step 2.
+
