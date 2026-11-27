@@ -339,3 +339,40 @@ Format:
 - Artefacts: `docs/specs/task-5.md` (`## Data model`, DoR item).
 - Problems / mistakes and how they were fixed: (1) The F5 guard `s.cdc_lsn > t.cdc_lsn` alone rejects a change whose transaction started before the snapshot point and committed after it (its change LSN is below the snapshot LSN) → added guard G2 and `cdc_is_snapshot` in silver (issue I1). (2) A constant `txnAppId` plus a deleted checkpoint would make Delta silently skip every write → requirement A1 (query id bound to the checkpoint). (3) Gold reading bronze before silver could lose a purge from both sides → fixed read order (L9). (4) A dropped or orphaned fact for a late customer → unknown member `-1` (AC11 dims = silver + 1, issue I2). (5) I first left a draft remark inside the L13 table and corrected it. Delta behaviours (txn for MERGE, appendOnly vs. OPTIMIZE) are marked *(verify)* for the architect. Nothing run against the stack, `.env` not read, nothing committed.
 - Handover to: data-architect (ADR 0005, A1–A8), analyst/orchestrator (I1–I3, I5), then Head of Data approval after Design.
+
+## 2026-11-27 data-architect – task 5
+- What I did: Stage 3 Design – decision. I wrote ADR 0005 with verdict **APPROVED** and 0 blocking items. Decisions:
+  - **MinIO is built from source (Q8 → c)**, because the official images are gone. The pins are server
+    `RELEASE.2025-10-15T17-29-55Z` (commit 9e49d5e7) and mc `RELEASE.2025-08-13T08-35-41Z` (commit 7394ce0d), built with
+    `golang:1.26.11-alpine3.24` onto `alpine:3.24.4` (both digest-pinned). The same image serves `minio-init`.
+  - **Jars:** the 4 new jars are checksummed in `jars.lock` (9 jars total): delta-spark/delta-storage 3.2.1,
+    hadoop-aws 3.3.4, aws-sdk-bundle 1.12.262. The Delta Python API comes from the jar on PYTHONPATH, with no pip.
+  - **s3a + Delta config** goes in `spark-defaults.conf`. Credentials use `EnvironmentVariableCredentialsProvider`, so
+    the keys never enter any conf.
+  - **Exactly-once:** `txnAppId` = `query.id` + output. The silver MERGE sets the txn SQL confs on the query's cloned
+    session and unsets them in `finally`.
+  - **Gold** is a stdlib scheduler that starts a fresh JVM child per run. `make gold` = stop → one-shot → start.
+  - **Single-writer rule** per Delta table.
+  - **Memory limits:** minio 768m, gold 1536m, spark stays 2g with a pre-approved 2560m, and the metaspace cap goes
+    256m → 384m.
+- Evidence (probes, offline network, removed afterwards):
+  - Docker Hub `minio/minio` and `minio/mc` return 404, and quay.io gives 401/no manifest.
+  - The source build took 1m42s; health, the console and the idempotent `mc admin` user/policy commands work; the
+    scoped key is denied outside `lake`.
+  - Delta 3.2.1 on MinIO: txn-skip works for appends **and** MERGE; appendOnly blocks DELETE but allows mergeSchema,
+    OPTIMIZE and VACUUM; the Delta stream source works with an s3a checkpoint; the cloned sessions are isolated per
+    query.
+  - A batch JVM peaks at 1.08 GiB with 190 MiB of metaspace.
+  - `deltalake` 1.6.6 reads the tables; only `QueryBuilder` exits cleanly.
+- Problems / mistakes and how they were fixed:
+  - (1) The spec assumed the official MinIO tags might still pull. They do not, so Q8's fallback (c) was applied, and
+    the Chainguard free tier was rejected because it serves `:latest` only.
+  - (2) The first Delta probe failed with `No module named delta`. The jar ships the Python package, so it was added to
+    PYTHONPATH, which became a builder rule.
+  - (3) Measuring showed the Task 4 metaspace cap (256m) would be too small, so it was raised before Build instead of
+    after an OOM (the ADR 0004 A3 lesson).
+  - (4) The deltalake pyarrow read aborted at exit (rc 134), so the README must use QueryBuilder.
+  - `.env` was not read and nothing was committed.
+- Handover to: orchestrator → Head of Data (approve Design). Then build in parallel: data-engineer (`spark/app`,
+  `spark/tests`) and devops-engineer (`infra/minio`, Spark image/conf, compose, Makefile, README). Non-blocking notes
+  N-A1..N-A3 go to the analyst.
