@@ -289,3 +289,9 @@ Format:
 - Verified: `docker compose up -d --build spark` → healthy in ~10 s, `-Xmx768m`, `MALLOC_ARENA_MAX=2` in the container. `make test` run 1 (job up 6 min): `PASS T4-AC17 spark peak 1197MiB = 58.5%`, stack peak 3087 MiB, `SMOKE TEST: ALL PASS`, rc 0. Run 2 (job up 16 min): `PASS T4-AC17 spark peak 1281MiB = 62.5%`, stack peak 3099 MiB, ALL PASS, rc 0. A separate 15 s sampler over the 23 min peaked at 1.249 GiB (62.4 %). OOMKilled=false, 0 restarts.
 - Problems / fixes: The heap change deviates from ADR 0004 §7 (`SPARK_DRIVER_MEMORY=1g`). It is recorded in the compose comment; the data-architect should amend §7, and the worst-case budget there should count malloc arenas. Not committed.
 - Handover to: orchestrator → code-reviewer (then release clean-start).
+
+## 2026-11-27 code-reviewer – task 4 (review)
+- What I did: Reviewed `git diff main...HEAD` (7 commits) against spec S1–S13/AC1–AC23 + addendum, ADR 0004 incl. §14 A1–A3 and CLAUDE.md conventions. Wrote `docs/handovers/task-4-review.md`: **APPROVE**, 0 blocking, 8 nits (drain budget vs grace period, T4-AC3 whole-log ERROR grep, T4-AC6 weaker than AC6, AC13 cleanup not asserted, regex `$` accepts a trailing newline, dead `clear_starting`/untyped listener params, T4-AC10 knob, ADR §8/§9 still say 1g).
+- Evidence: `make spark-test` 25 OK; `config -q` OK; live log 0 ERROR, 5 queries progressing, healthy; read-only spark-sql: 0 gaps/duplicates in changes/orders, only the 5 transitions, each window once; AC16 rc=2; AC22 0 hits; spark 57 % of 2 GiB; probe confirmed the regex/newline nit.
+- Problems / fixes: The running image predates the comment-only commit 046e33d (I diffed it against HEAD: only that comment differs). Noted for the release clean start. I did not run `make test`/`test-ac13`/state-changing commands.
+- Handover to: orchestrator → Head of Data (merge approval); nits optional for data-engineer / devops-engineer / architect.
