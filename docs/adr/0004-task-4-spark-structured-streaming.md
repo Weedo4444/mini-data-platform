@@ -452,7 +452,7 @@ and the window state is a handful of windows. RocksDB is not needed.
 | `SPARK_CONSOLE_ROWS` | no | `5` | integer ≥ 0 (0 = no orders sample) |
 | `SPARK_MASTER` | no | `local[2]` | any Spark master URL |
 | `SPARK_LOG_LEVEL` | no | `INFO` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` (job logger only; not `LOG_LEVEL`, which `.env` shares with the consumer) |
-| `SPARK_DRIVER_MEMORY` | no | Spark default `1g` | read by Spark's launcher, not by our code; compose sets `1g` |
+| `SPARK_DRIVER_MEMORY` | no | Spark default `1g` | read by Spark's launcher, not by our code; compose sets `768m` (A3; `1g` at design) |
 | `SPARK_UI_HOST_PORT` | – | compose `4040` | compose interpolation only |
 
 Empty string = unset (same rule as the simulator and consumer). Invalid → exit 2 with one line naming the variable.
@@ -474,7 +474,7 @@ No secrets in Task 4.
       LAKE_ROOT: /data/lake
       CHECKPOINT_ROOT: /data/checkpoints
       SPARK_TRIGGER: processingTime             # fixed: availableNow + restart policy would loop
-      SPARK_DRIVER_MEMORY: 1g
+      SPARK_DRIVER_MEMORY: 768m                 # A3 (was 1g at design)
       SPARK_TOPICS: ${SPARK_TOPICS:-}
       SPARK_TRIGGER_INTERVAL_SEC: ${SPARK_TRIGGER_INTERVAL_SEC:-}
       SPARK_CONSOLE_ROWS: ${SPARK_CONSOLE_ROWS:-}

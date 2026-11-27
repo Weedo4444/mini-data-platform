@@ -119,6 +119,9 @@ class ValidationTest(unittest.TestCase):
                 h.envelope("c", None, o(9, order_ts="2026-13-45T10:00:00Z")),  # matches regex, cast null
                 h.envelope("u", o(10, updated_ts="garbage"), o(10, "PAID")),  # before image is checked too
                 h.envelope("c", None, o(11, unit_price="abc", order_ts="x")),  # first failing column decides
+                # java.util.regex `$` matches before a final newline and Spark's cast trims it: `\z` must reject both.
+                h.envelope("c", None, o(12, unit_price="19.90\n", total_amount="39.80")),
+                h.envelope("c", None, o(13, order_ts="2026-11-26T10:00:00Z\n")),
             ]
         )
         self.assertEqual(
@@ -135,6 +138,8 @@ class ValidationTest(unittest.TestCase):
                 ("cast_failed", "cast failed: after.order_ts"),
                 ("cast_failed", "cast failed: before.updated_ts"),
                 ("cast_failed", "cast failed: after.unit_price"),
+                ("cast_failed", "cast failed: after.unit_price"),
+                ("cast_failed", "cast failed: after.order_ts"),
             ],
         )
 

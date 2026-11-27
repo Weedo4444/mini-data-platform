@@ -48,6 +48,12 @@ finish() {
     left_dir=$(SPARK_SH 'test -e /data/t4test && echo yes || echo no' 2>/dev/null | tr -d '\r')
     echo "cleanup: t4test topics left=$left_topics, t4test subjects left=$left_subjects, /data/t4test exists=$left_dir"
     rm -rf "$TMP"
+    # A leftover is a FAIL even after a PASS verdict: it would shift the offsets of the next run and pollute
+    # `make topics` / `make subjects` (spec AC13 expects no t4test entry after cleanup).
+    if [ "$left_topics" != 0 ] || [ "$left_subjects" != 0 ] || [ "$left_dir" != no ]; then
+        echo "FAIL AC13 cleanup incomplete"
+        exit 1
+    fi
 }
 trap finish EXIT
 

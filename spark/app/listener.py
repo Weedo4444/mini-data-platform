@@ -17,6 +17,12 @@ import threading
 from pathlib import Path
 
 from pyspark.sql.streaming import StreamingQueryListener
+from pyspark.sql.streaming.listener import (
+    QueryIdleEvent,
+    QueryProgressEvent,
+    QueryStartedEvent,
+    QueryTerminatedEvent,
+)
 
 from .healthcheck import EXPECTED_FILE, HEALTH_DIR, STARTING_FILE
 
@@ -44,12 +50,6 @@ class Heartbeats:
 
     def starting(self) -> None:
         self.touch(STARTING_FILE)
-
-    def clear_starting(self) -> None:
-        try:
-            (self.dir / STARTING_FILE).unlink()
-        except OSError:
-            pass
 
     def expect(self, names: list[str]) -> None:
         (self.dir / EXPECTED_FILE).write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
@@ -82,12 +82,12 @@ class HealthListener(StreamingQueryListener):
         self._flow = flow_queries
         self._names: dict[str, str] = {}
 
-    def onQueryStarted(self, event) -> None:  # noqa: N802, ANN001 (PySpark API names)
+    def onQueryStarted(self, event: QueryStartedEvent) -> None:  # noqa: N802 (PySpark API names)
         if event.name:
             self._names[str(event.id)] = event.name
             self._hb.touch(event.name)
 
-    def onQueryProgress(self, event) -> None:  # noqa: N802, ANN001
+    def onQueryProgress(self, event: QueryProgressEvent) -> None:  # noqa: N802
         progress = event.progress
         name = progress.name
         if not name:
@@ -109,10 +109,10 @@ class HealthListener(StreamingQueryListener):
                     duration,
                 )
 
-    def onQueryIdle(self, event) -> None:  # noqa: N802, ANN001
+    def onQueryIdle(self, event: QueryIdleEvent) -> None:  # noqa: N802
         name = self._names.get(str(event.id))
         if name:
             self._hb.touch(name)
 
-    def onQueryTerminated(self, event) -> None:  # noqa: N802, ANN001
+    def onQueryTerminated(self, event: QueryTerminatedEvent) -> None:  # noqa: N802
         pass

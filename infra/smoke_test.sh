@@ -25,6 +25,7 @@
 #   SMOKE_MIN_STREAM_SEC    default 300 – minimum streaming time since the snapshot before AC7/AC22 (demo mode: lower)
 #   SMOKE_READY_SEC         default 300 – how long the preflight waits for the connector and topics
 #   SMOKE_AC11_MIN_EVENTS   default 20 – minimum orders events since T0 for the AC11 p95
+#   SMOKE_T4_AC10_MIN_EVENTS default = SMOKE_AC11_MIN_EVENTS (20) – minimum orders events since T0 for the T4-AC10 p95
 #   SMOKE_T3_LATENCY_SEC    default 90 – how long the T3-AC11 consumer streams new events (>= 20 orders events)
 #   SMOKE_T0_MS             test knob only: override the "new events" anchor (a future value must make the
 #                           T0-anchored checks AC7/AC8/AC9/AC22 FAIL – that is how the check itself is tested)
@@ -662,23 +663,33 @@ P() { echo "parquet.\`/data/lake/$1\`"; }
 # Rows of the combined SQL result that start with label $1 (tab-separated), label removed.
 t4rows() { grep -P "^$1\t" "$TMP/t4.tsv" | cut -f2-; }
 
-# T4-AC3 – every query of the design is making progress, and the job log has no error
-t4_counts=$($COMPOSE logs --no-log-prefix spark 2>/dev/null | grep -oE 'progress query=[a-z_0-9]+' | sort | uniq -c \
+# T4-AC3 – every query of the design is making progress, and the job log has no error. Only the log of the CURRENT
+# run counts (since the container's last start): an expected restart (new schema id, ADR 0004 O5.1; a broker outage)
+# logs one ERROR before the restart and would otherwise fail this check forever.
+t4_since=$(docker inspect -f '{{.State.StartedAt}}' "$($COMPOSE ps -q spark)" 2>/dev/null)
+t4_log() { $COMPOSE logs --no-log-prefix ${t4_since:+--since "$t4_since"} spark 2>/dev/null; }
+t4_counts=$(t4_log | grep -oE 'progress query=[a-z_0-9]+' | sort | uniq -c \
     | awk '{sub("query=", "", $3); print $3 ":" $1}' | tr '\n' ' ')
-t4_err=$($COMPOSE logs spark 2>/dev/null | grep -cE ' ERROR |Traceback|StreamingQueryException')
+t4_err=$(t4_log | grep -cE ' ERROR |Traceback|StreamingQueryException')
 t4_state=$($COMPOSE ps spark 2>/dev/null | tail -n +2 | grep -oE '\((healthy|unhealthy|health: starting)\)')
 ac3_ok=1
 for q in changes_customers changes_products changes_orders order_flow_1m order_flow_1m_console; do
     printf '%s' "$t4_counts" | grep -qE "(^| )$q:[1-9]" || ac3_ok=0
 done
 if [ "$ac3_ok" = 1 ] && [ "$t4_err" = 0 ] && [ "$t4_state" = "(healthy)" ]; then
-    pass T4-AC3 "spark $t4_state progress lines: $t4_counts| ERROR/Traceback/StreamingQueryException: $t4_err"
+    pass T4-AC3 "spark $t4_state since $t4_since progress lines: $t4_counts| ERROR/Traceback/StreamingQueryException: $t4_err"
 else
     fail T4-AC3 "spark state=${t4_state:-<not running>} progress lines: [$t4_counts] ERROR/Traceback/StreamingQueryException: $t4_err"
 fi
 
+# T4-AC6 reference: current customers with a null city in PG, read 2 s BEFORE (p1) and right AFTER (p2) the end
+# offsets. The simulator only moves a customer to another non-null city, so this count can only go down; the Spark
+# replay up to the end offsets (capture latency < 2 s) must therefore lie in [p2, p1] (exact when nothing changed).
+t4_city_pg1=$(echo "SELECT count(*) FROM customers WHERE city IS NULL" | PSQL 2>/dev/null)
+sleep 2
 # End offsets BEFORE the wait: everything below them must be in the Spark output after > 2 triggers (10 s each).
 t4_ends=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -1 2>/dev/null)
+t4_city_pg2=$(echo "SELECT count(*) FROM customers WHERE city IS NULL" | PSQL 2>/dev/null)
 t4_starts=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -2 2>/dev/null)
 sleep 30
 # Upper offset per topic of the T3-AC7 consumer read (the reference for T4-AC5) + its op counts up to that offset.
@@ -707,7 +718,9 @@ q="$q SELECT 'types_o', typeof(unit_price), typeof(total_amount), typeof(order_t
 q="$q SELECT 'types_p', typeof(weight_kg), typeof(created_ts) FROM $(P changes/products) LIMIT 1;"
 q="$q SELECT 'nulls_o', count(*) FROM $(P changes/orders) WHERE order_ts IS NULL OR updated_ts IS NULL OR unit_price IS NULL OR total_amount IS NULL OR status IS NULL;"
 q="$q SELECT 'nulls_p', count(*) FROM $(P changes/products) WHERE unit_price IS NULL OR weight_kg IS NULL OR created_ts IS NULL;"
+c_end=$(offset_of "$t4_ends" shop.public.customers); c_end=${c_end:-0}
 q="$q SELECT 'city', count_if(city IS NULL), count_if(city = '') FROM $(P changes/customers);"
+q="$q SELECT 'city_now', count(*) FROM (SELECT city, cdc_op, row_number() OVER (PARTITION BY customer_id ORDER BY kafka_offset DESC) rn FROM $(P changes/customers) WHERE kafka_offset < $c_end) WHERE rn = 1 AND cdc_op <> 'd' AND city IS NULL;"
 q="$q SELECT 'trans', coalesce(status_transition, 'NULL'), count(*), min(status_dwell_sec) FROM $(P changes/orders) WHERE cdc_op = 'u' GROUP BY 2 ORDER BY 2;"
 q="$q SELECT 'amount_bad', count(*) FROM $(P changes/orders) WHERE is_amount_ok = false;"
 q="$q SELECT 'purge_bad', count(*) FROM $(P changes/orders) WHERE cdc_op = 'd' AND status <> 'CANCELLED';"
@@ -746,13 +759,15 @@ if [ "$ac5_ok" = 1 ]; then pass T4-AC5 "op counts = consumer reference, cdc_is_s
 
 # T4-AC6 – types, no nulls in NOT NULL columns (variable-fraction timestamps parsed), city nulls kept as null
 types_o=$(t4rows types_o | tr '\t' ' '); types_p=$(t4rows types_p | tr '\t' ' ')
-nulls_o=$(t4rows nulls_o); nulls_p=$(t4rows nulls_p); city=$(t4rows city | tr '\t' ' ')
+nulls_o=$(t4rows nulls_o); nulls_p=$(t4rows nulls_p); city=$(t4rows city | tr '\t' ' '); city_now=$(t4rows city_now)
+city_cmp="current-state city IS NULL: spark=$city_now pg=$t4_city_pg1..$t4_city_pg2"
 if [ "$types_o" = "decimal(10,2) decimal(10,2) timestamp timestamp int boolean timestamp" ] \
    && [ "$types_p" = "decimal(10,3) timestamp" ] && [ "$nulls_o" = 0 ] && [ "$nulls_p" = 0 ] \
-   && printf '%s' "$city" | grep -qE '^[1-9][0-9]* 0$'; then
-    pass T4-AC6 "orders: $types_o | products: $types_p | NOT NULL violations 0/0 | customers city null=${city% *} empty=${city#* }"
+   && printf '%s' "$city" | grep -qE '^[0-9]+ 0$' \
+   && [ -n "$city_now" ] && [ "$city_now" -ge "${t4_city_pg2:-x}" ] 2>/dev/null && [ "$city_now" -le "${t4_city_pg1:-x}" ] 2>/dev/null; then
+    pass T4-AC6 "orders: $types_o | products: $types_p | NOT NULL violations 0/0 | $city_cmp | change rows city null=${city% *} empty=${city#* }"
 else
-    fail T4-AC6 "orders: [$types_o] products: [$types_p] nulls orders=$nulls_o products=$nulls_p city(null empty)=[$city]"
+    fail T4-AC6 "orders: [$types_o] products: [$types_p] nulls orders=$nulls_o products=$nulls_p | $city_cmp | change rows city(null empty)=[$city]"
 fi
 
 # T4-AC8 – enrichment: only the five lifecycle transitions, no u without transition, dwell >= 0, amounts consistent,
@@ -768,10 +783,11 @@ fi
 
 # T4-AC10 – end-to-end freshness PG commit -> change row (ingest_ts = batch time), orders events committed since T0
 read -r f_p95 f_n <<<"$(t4rows fresh | tr '\t' ' ')"
-if [ "${f_n:-0}" -ge "${SMOKE_AC11_MIN_EVENTS:-20}" ] 2>/dev/null && [ "${f_p95:-999999}" -le 30000 ] 2>/dev/null; then
+T4_AC10_MIN_EVENTS="${SMOKE_T4_AC10_MIN_EVENTS:-${SMOKE_AC11_MIN_EVENTS:-20}}"
+if [ "${f_n:-0}" -ge "$T4_AC10_MIN_EVENTS" ] 2>/dev/null && [ "${f_p95:-999999}" -le 30000 ] 2>/dev/null; then
     pass T4-AC10 "p95 commit -> change row = ${f_p95} ms (<= 30000) over $f_n orders events since T0"
 else
-    fail T4-AC10 "p95=${f_p95:-<none>} ms over ${f_n:-0} orders events since T0 (need >= ${SMOKE_AC11_MIN_EVENTS:-20} events, <= 30000 ms)"
+    fail T4-AC10 "p95=${f_p95:-<none>} ms over ${f_n:-0} orders events since T0 (need >= $T4_AC10_MIN_EVENTS events, <= 30000 ms)"
 fi
 
 # T3-AC20 – resources: peak memory over the whole test (sampler started at the top), explicit consumer limit,

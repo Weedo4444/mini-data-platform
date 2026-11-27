@@ -36,6 +36,10 @@ Rules that are easy to break:
 - A decode failure in PERMISSIVE mode is an all-null struct, so the test is `env.op IS NULL`, not `env IS NULL`.
 - An unknown schema id is resolved in the handler before any write. If it is registered for the topic, the job fails
   (exit 1). The restart then rebuilds the decoder. On a 404 the message is quarantined.
+- The S5 regexes run in Spark SQL `rlike` (`java.util.regex`), so they end with `\z`, not `$`. In Java, `$` also
+  matches before a final newline, and Spark's cast would then trim `"19.90\n"` into a valid value.
+- Graceful stop: all queries share one drain budget of 30 s. A watchdog forces exit 1 at 50 s, so Docker's SIGKILL at
+  `stop_grace_period` 60 s is never reached.
 - No row values in logs. The console prints only orders samples and order-flow windows, never customers.
 - `spark.sql.codegen.wholeStage=false`. The decode/validate projection has about 90 fields and an 11-step S7 chain.
   Fused, it exceeds the JVM's 64 KB method limit, and Spark would log a WARN with a stack trace on every batch.
@@ -62,6 +66,8 @@ The Confluent frames are built with Spark's own `to_avro` plus the 5-byte header
 
 ## Live tests
 
-- `make test`: the `T4-` section of `infra/smoke_test.sh` (T4-AC3/4/5/6/8/10/17).
+- `make test`: the `T4-` section of `infra/smoke_test.sh` (T4-AC3/4/5/6/8/10/17). T4-AC3 reads only the log since
+  the container's last start. T4-AC10 needs at least `SMOKE_T4_AC10_MIN_EVENTS` orders events since the test start
+  (default: `SMOKE_AC11_MIN_EVENTS`, i.e. 20); lower it for a quick demo run.
 - `make test-ac13`: `infra/t4_ac13.sh`. It covers schema evolution, a non-AVRO value and a tombstone on the scratch
   topic `t4test.public.orders`, with a one-shot `availableNow` run against `/data/t4test`. It cleans up after itself.

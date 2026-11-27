@@ -295,3 +295,17 @@ Format:
 - Evidence: `make spark-test` 25 OK; `config -q` OK; live log 0 ERROR, 5 queries progressing, healthy; read-only spark-sql: 0 gaps/duplicates in changes/orders, only the 5 transitions, each window once; AC16 rc=2; AC22 0 hits; spark 57 % of 2 GiB; probe confirmed the regex/newline nit.
 - Problems / fixes: The running image predates the comment-only commit 046e33d (I diffed it against HEAD: only that comment differs). Noted for the release clean start. I did not run `make test`/`test-ac13`/state-changing commands.
 - Handover to: orchestrator → Head of Data (merge approval); nits optional for data-engineer / devops-engineer / architect.
+
+## 2026-11-27 data-engineer – task 4 (review nits N1–N7)
+- What I did: fixed the code-reviewer nits in my files:
+  - N1 `main.py`: one shared 30 s drain budget for all queries, plus a 50 s watchdog (exit 1 with an ERROR line) below `stop_grace_period` 60 s.
+  - N2 T4-AC3: counts log lines only since the container's last `StartedAt`.
+  - N3 T4-AC6: compares the current-state null-city count with PG. The Spark replay goes up to the end offsets; PG is read before (p1) and after (p2) them, and because the count only decreases, it is exact when nothing changed.
+  - N4 `t4_ac13.sh`: leftovers after cleanup → `FAIL AC13 cleanup incomplete`, exit 1.
+  - N5 S5 regexes end with `\z`: they run in `java.util.regex`, where `$` also matches before a final newline. Added tests for `"19.90\n"` and a timestamp with a trailing newline.
+  - N6 removed the unused `clear_starting()` and typed the listener callbacks.
+  - N7 `SMOKE_T4_AC10_MIN_EVENTS` (falls back to `SMOKE_AC11_MIN_EVENTS`), documented in `spark/README.md` and the smoke-test header.
+  - New `tests/test_main.py`: StopFlag/watchdog, the shared drain budget and stop order, exit 2/0 of `main()`.
+- Verified: `make spark-test` 29/29 OK. `make test` SMOKE TEST: ALL PASS (T4-AC17 62.2 % after devops' MALLOC_ARENA_MAX=2 + 768m). `make test-ac13` PASS A=6 B=12, cleanup complete. AC11: stop 2.3 s, exit 0, `stopped cleanly`, batch ids continue (1048).
+- Problems / fixes: while removing a helper I had just added, a scripted text replacement moved `StopFlag.is_set()` inside `_force_exit`. The redeployed job crash-looped (AttributeError, exit 1, restarts) for about 3 min until I fixed it. No unit test covered `main()` yet; `tests/test_main.py` now does. Lesson: run `make spark-test` before `up -d --build`. `.env` not read, nothing committed.
+- Handover to: orchestrator → devops-engineer (release, clean-start test AC15).

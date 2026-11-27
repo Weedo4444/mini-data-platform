@@ -28,7 +28,10 @@ from .writer import LakeWriter
 
 log = logging.getLogger("spark_job")
 
-DRAIN_TIMEOUT_SEC = 30.0
+# One budget for draining ALL queries (not per query), and a hard watchdog below compose's stop_grace_period (60 s):
+# a graceful stop must end before Docker sends SIGKILL (AC11), even if a stop() hangs up to stopTimeout.
+DRAIN_BUDGET_SEC = 30.0
+SHUTDOWN_WATCHDOG_SEC = 50.0
 POLL_SEC = 2
 
 
@@ -65,10 +68,23 @@ class StopFlag:
 
     def _handle(self, signum: int, _frame: FrameType | None) -> None:
         self.signal_name = signal.Signals(signum).name
+        if not self._event.is_set():
+            watchdog = threading.Timer(SHUTDOWN_WATCHDOG_SEC, _force_exit, args=(self.signal_name,))
+            watchdog.daemon = True
+            watchdog.start()
         self._event.set()
 
     def is_set(self) -> bool:
         return self._event.is_set()
+
+
+def _force_exit(signal_name: str) -> None:
+    """Last resort: the drain or a query stop hung. Exit before Docker's SIGKILL so the log says why; the checkpoints
+    stay consistent (an interrupted batch is re-run on the next start, at-least-once, ADR 0004 section 5)."""
+    log.error("graceful stop after %s exceeded %.0f s, forcing exit", signal_name, SHUTDOWN_WATCHDOG_SEC)
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    os._exit(1)
 
 
 def _failure_summary(exc: BaseException | None) -> str:
@@ -101,12 +117,13 @@ def _load_decode_plans(cfg: Config, registry: SchemaRegistryClient) -> dict[str,
 
 def _stop_queries(queries: list, drain: bool) -> None:
     """Order-flow queries first (they read the changes files), then changes_*. With drain=True each query is
-    stopped only between triggers (up to 30 s), so a graceful stop never leaves a half-written batch."""
+    stopped between triggers, so a graceful stop never leaves a half-written batch. The drain budget is shared by all
+    queries: once it is used up, the remaining queries are stopped at once (stop() interrupts a running batch)."""
     ordered = [q for q in queries if q.name in FLOW_QUERIES] + [q for q in queries if q.name not in FLOW_QUERIES]
+    deadline = time.monotonic() + DRAIN_BUDGET_SEC
     for q in ordered:
         try:
             if drain:
-                deadline = time.monotonic() + DRAIN_TIMEOUT_SEC
                 while q.isActive and q.status.get("isTriggerActive") and time.monotonic() < deadline:
                     time.sleep(0.1)
             q.stop()

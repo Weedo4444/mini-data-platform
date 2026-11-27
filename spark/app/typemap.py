@@ -102,12 +102,14 @@ def raw_type_of(col: Column) -> str:
     return "string" if col.is_decimal else RAW_SPARK_TYPE[col.kind]
 
 
+# The regexes run in Spark SQL `rlike`, i.e. java.util.regex: there `$` also matches BEFORE a final line terminator,
+# so "19.90\n" would pass `...$` and then cast (Spark trims it). `\z` is the true end of input.
 def decimal_regex(precision: int, scale: int) -> str:
-    """S5 decimal rule: `^-?[0-9]{1,p-s}(\\.[0-9]{1,s})?$` – rejects garbage, overflow and extra fraction digits,
-    which non-ANSI Spark would turn into null or silently round."""
-    return rf"^-?[0-9]{{1,{precision - scale}}}(\.[0-9]{{1,{scale}}})?$"
+    """S5 decimal rule `^-?[0-9]{1,p-s}(\\.[0-9]{1,s})?` anchored at the end with `\\z` – rejects garbage, overflow,
+    extra fraction digits and trailing whitespace, which non-ANSI Spark would turn into null, round or trim."""
+    return rf"^-?[0-9]{{1,{precision - scale}}}(\.[0-9]{{1,{scale}}})?\z"
 
 
 # S5 timestamp rule: ZonedTimestamp in UTC with 0-6 fraction digits. Spark's cast alone would also accept a date
 # only, a space instead of 'T' and offsets, which would hide a contract break.
-TIMESTAMP_REGEX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$"
+TIMESTAMP_REGEX = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z\z"
