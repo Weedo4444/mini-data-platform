@@ -2,10 +2,12 @@
 # Task 1: postgres (CDC-ready source DB) + simulator (Python business process).
 # Task 2: kafka (KRaft) + schema-registry + connect (Debezium + Confluent AVRO) + connect-init (registration).
 # Task 3: consumer (Python AVRO consumer that prints the decoded CDC events; no new Kafka/SR settings).
-# Later tasks add spark, minio and their init jobs on the same network.
+# Task 4: spark (Structured Streaming job: CDC topics -> decoded, typed change rows + order-flow aggregate, Parquet).
+# Later tasks add minio and its init job on the same network.
 # Decisions: docs/adr/0001-task-1-source-db-and-simulator.md (section 2 = postgres, 3.7 = simulator),
 #            docs/adr/0002-task-2-cdc-debezium-kafka-avro.md (sections 1-8 = the Task 2 services),
-#            docs/adr/0003-task-3-kafka-schema-registry-consumer.md (section 5 = consumer, section 7 = SR headroom).
+#            docs/adr/0003-task-3-kafka-schema-registry-consumer.md (section 5 = consumer, section 7 = SR headroom),
+#            docs/adr/0004-task-4-spark-structured-streaming.md (sections 6-9 = spark).
 # No `version:` key on purpose: it is obsolete in Compose v2 and only produces a warning.
 
 name: mini-data-platform
@@ -302,6 +304,68 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  spark:
+    <<: *service-defaults
+    # Task 4 (ADR 0004 sections 2, 6-9): one Structured Streaming driver in local[2] mode (= the course diagram's
+    # "Spark single node"). Image = official spark:3.5.9 + 5 checksummed jars baked in (spark/Dockerfile).
+    # One-shot runs (unit tests, spark-sql, AC13) use `docker compose run --rm --no-deps spark` (see Makefile).
+    build:
+      context: ./spark
+    depends_on:
+      kafka:
+        condition: service_healthy
+      # Not connect / connect-init: the job waits for the Schema Registry subjects itself, which appear with the
+      # connector's first record (AC15), and subscribePattern tolerates topics that do not exist yet.
+      schema-registry:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      # Both required by the job (no path defaults in code, AC16); both on the spark_data volume below.
+      LAKE_ROOT: /data/lake
+      CHECKPOINT_ROOT: /data/checkpoints
+      # Fixed for the service: availableNow ends the job with exit 0, and the restart policy would turn that into an
+      # endless re-run loop. One-shot runs override it with `compose run -e SPARK_TRIGGER=availableNow`.
+      SPARK_TRIGGER: processingTime
+      # Read by Spark's launcher (not by our code). 768m, not ADR 0004's 1g: G1 commits the heap up to -Xmx (NMT: 912 MB
+      # committed) while only 420-570 MB is used, and the 2 GB cgroup also has to hold ~300 MB of native thread memory,
+      # metaspace, code cache and the Python driver (T4-AC17: peak < 90 % of mem_limit). A heap OOM exits the JVM
+      # (-XX:+ExitOnOutOfMemoryError) and the restart policy resumes from the checkpoints.
+      SPARK_DRIVER_MEMORY: 768m
+      # Presentation / scope: overridable from the shell or .env; empty = code default.
+      # Not passed from .env on purpose: SPARK_WINDOW, SPARK_WATERMARK, SPARK_STARTING_OFFSETS,
+      # SPARK_MAX_OFFSETS_PER_TRIGGER (they change checkpoint semantics; use `compose run -e` in test runs only).
+      SPARK_TOPICS: ${SPARK_TOPICS:-}
+      SPARK_TRIGGER_INTERVAL_SEC: ${SPARK_TRIGGER_INTERVAL_SEC:-}
+      SPARK_CONSOLE_ROWS: ${SPARK_CONSOLE_ROWS:-}
+      SPARK_LOG_LEVEL: ${SPARK_LOG_LEVEL:-}
+    volumes:
+      # Output (/data/lake) + checkpoints (/data/checkpoints) together on one named volume, so they can only be
+      # kept or wiped together. Named volume, no bind mount: no SELinux label needed.
+      - spark_data:/data
+    ports:
+      # Spark UI ("Structured Streaming" tab), loopback only. Never 8081 (= Schema Registry).
+      - "127.0.0.1:${SPARK_UI_HOST_PORT:-4040}:4040"
+    mem_limit: 2g
+    healthcheck:
+      # Fails only if a query (or the start-up wait loop) stops touching its heartbeat file for 60 s, i.e. a hung
+      # driver; a dead query makes the driver exit 1 and the restart policy handles it.
+      test: ["CMD", "python3", "/opt/spark-app/app/healthcheck.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      # JVM start + Schema Registry lookups + first batches of 5 queries.
+      start_period: 120s
+    # The driver drains running micro-batches (up to 30 s per query, stopTimeout 30 s) before it stops: a graceful
+    # stop then writes no duplicates (AC11). 60 s leaves room before SIGKILL.
+    stop_grace_period: 60s
+    # Progress lines every 10 s per query + console order flow: rotate like the consumer (max ~30 MB).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 networks:
   # No fixed `name:`: compose prefixes it with the project name, so a second stack
   # (e.g. `-p test`) gets its own isolated network.
@@ -311,3 +375,5 @@ volumes:
   pg_data:
   # Kafka log dirs = CDC topics + Connect configs/offsets/status + _schemas. Removed only by `down -v`.
   kafka_data:
+  # Spark outputs + checkpoints (Task 4). Removed only by `down -v` or emptied by `make spark-reset`.
+  spark_data:

@@ -9,7 +9,7 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 - [x] Task 2 – Debezium CDC (Kafka + Schema Registry introduced here) –
   [release report](docs/handovers/task-2-release.md)
 - [x] Task 3 – Kafka + Schema Registry + consumer – [release report](docs/handovers/task-3-release.md)
-- [ ] Task 4 – Spark Structured Streaming
+- [x] Task 4 – Spark Structured Streaming – [release report](docs/handovers/task-4-release.md)
 - [ ] Task 5 – MinIO + Delta Lake
 - [ ] Task 6 – Automation & reliability
 
@@ -18,23 +18,28 @@ _To be completed by the agents (diagram + description)._
 
 ## Deploy from scratch
 _Current scope: Task 1 (`postgres` + `simulator`), Task 2 (`kafka`, `schema-registry`, `connect`, one-shot
-`connect-init`) and Task 3 (`consumer`). Later tasks extend this section; the full version comes in Task 6._
+`connect-init`), Task 3 (`consumer`) and Task 4 (`spark`). Later tasks extend this section; the full version comes in
+Task 6._
 
 **Prerequisites**
-- Docker Engine with the Compose v2 plugin (`docker compose version`), `make` (optional), ~3 GB free RAM for
-  Tasks 1–3 (memory limits: kafka 1 GB, connect 1 GB, schema-registry 768 MB, consumer 256 MB; the full stack later
-  needs 6–8 GB).
+- Docker Engine with the Compose v2 plugin (`docker compose version`), `make` (optional), ~5 GB free RAM for
+  Tasks 1–4 (memory limits: kafka 1 GB, connect 1 GB, schema-registry 768 MB, consumer 256 MB, **spark 2 GB**,
+  typically ≈ 1.2–1.5 GB used; the full stack with MinIO later needs 6–8 GB).
 - Internet access on the first build: `connect/Dockerfile` downloads 31 pinned jars (Confluent AVRO converter) from
   `packages.confluent.io` and Maven Central and checks each SHA-256 from `connect/jars.lock`; `consumer/Dockerfile`
-  installs two pinned wheels from PyPI (`confluent-kafka`, `fastavro`).
+  installs two pinned wheels from PyPI (`confluent-kafka`, `fastavro`); `spark/Dockerfile` pulls the official
+  `spark:3.5.9-scala2.12-java17-python3-ubuntu` image (~1.9 GB) and downloads 5 pinned jars (~6 MB, Kafka source +
+  AVRO) from Maven Central, checking each SHA-256 from `spark/jars.lock`. After the first build, restarts and clean
+  starts need no internet.
 - Your user can run Docker: on Fedora either add it to the `docker` group
   (`sudo usermod -aG docker $USER`, then log out and in) or prefix the commands with `sudo`.
 - Fedora / SELinux: the bind mount `./data` uses the shared label `:z` in `docker-compose.yml` (Docker relabels
   the directory as `container_file_t` without a per-container MCS category, so several containers and parallel
   stacks can read it; the private `:Z` would let only the last container that mounted it read it), so no manual
   `chcon` is needed.
-- Free host ports on `127.0.0.1`: `5432` Postgres, `9092` Kafka, `8081` Schema Registry, `8083` Kafka Connect
-  (or set `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `SCHEMA_REGISTRY_HOST_PORT`, `CONNECT_HOST_PORT` in `.env`).
+- Free host ports on `127.0.0.1`: `5432` Postgres, `9092` Kafka, `8081` Schema Registry, `8083` Kafka Connect,
+  `4040` Spark UI (or set `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `SCHEMA_REGISTRY_HOST_PORT`, `CONNECT_HOST_PORT`,
+  `SPARK_UI_HOST_PORT` in `.env`).
 
 **Steps**
 ```bash
@@ -47,10 +52,13 @@ Start order (enforced by healthchecks + `depends_on`): postgres → simulator; k
 (healthy only after the AVRO converter is loaded) → connect-init (also waits for the simulator) registers the
 Debezium connector `shop-postgres-cdc`. The `consumer` starts as soon as kafka + schema-registry are healthy (in
 parallel with connect); it does not wait for the topics, its regex subscription picks them up when the connector's
-snapshot creates them (within ~15 s). Measured in the release test: connector `RUNNING` ~35 s after
+snapshot creates them (within ~15 s). The `spark` job also starts once kafka + schema-registry are healthy; it waits
+by itself until the three `shop.public.<table>-value` subjects exist (logging `WARNING waiting for schema registry
+subject …` every 30 s and staying healthy meanwhile), then starts its queries from `earliest`. Measured in the release test: connector `RUNNING` ~35 s after
 `down -v && up -d --build` on a warm build cache (the first build also downloads the images and 31 jars).
 Task 3 release: 6 services healthy, `connect-init` Exited (0) and the connector `RUNNING` 33 s after `down -v`; the consumer printed the
 snapshot of all 3 topics 38 s after `down -v`, with no manual step.
+Task 4 release: `up` returned after 29 s; all 7 long-running services (incl. `spark`) healthy at +29 s, `connect-init` Exited (0) / connector `RUNNING` at +33 s; Spark waited for the subjects, started its 5 queries and wrote the first change rows 42 s after `down -v` (warm build cache; the first build also pulls the ~1.9 GB Spark image).
 Compose refuses to start if `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing (`required variable ... is missing`).
 
 **Check that it works**
@@ -107,6 +115,11 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 | Consumer unit tests (offline) | `make consumer-test` |
 | Smoke test | `make test` (`infra/smoke_test.sh`) |
 | Consumer robustness test (Task 3 AC14, scratch topic) | `make test-ac14` (`infra/t3_ac14.sh`) |
+| Watch the Spark job | `make spark-logs` (`docker compose logs -f spark`); Spark UI <http://localhost:4040> |
+| Query the Spark output | ``make spark-sql Q='SELECT count(*) FROM parquet.`/data/lake/changes/orders`'`` (no `Q` = interactive shell) |
+| Reset the Spark output + checkpoints | `make spark-reset` |
+| Spark unit tests (offline) | `make spark-test` |
+| Spark robustness test (Task 4 AC13, scratch topic) | `make test-ac13` (`infra/t4_ac13.sh`) |
 
 **Common problems**
 - `port is already allocated` → another Postgres uses 5432: set `POSTGRES_HOST_PORT=55432` in `.env`.
@@ -276,6 +289,95 @@ set in `.env` (see `.env.example`), then `docker compose up -d consumer`.
   `localhost` addresses with the host ports from `.env`; `kafka:29092` only works inside the compose network.
 - Consumer `OOMKilled` (`docker inspect -f '{{.State.OOMKilled}}' $(docker compose ps -q consumer)`) → not expected
   (prefetch is capped at 16 MB, limit 256 MB); report it with `docker stats` output.
+
+### Process the stream with Spark (Task 4)
+Decisions: [ADR 0004](docs/adr/0004-task-4-spark-structured-streaming.md); output contracts, columns and log wording:
+`## Data model` in [docs/specs/task-4.md](docs/specs/task-4.md); job code, env table and tests:
+[spark/README.md](spark/README.md).
+
+**What runs.** One `spark` service: a PySpark 3.5.9 driver in `local[2]` mode (the course diagram's "Spark single
+node"), image = official `spark:3.5.9-scala2.12-java17-python3-ubuntu` + 5 checksummed jars (`spark/jars.lock`). It
+reads the three CDC topics from `kafka:29092`, strips the 5-byte Confluent header, decodes each message with the writer
+schema of its id from Schema Registry, unwraps the Debezium envelope, casts and enriches the rows, and builds a
+1-minute order-flow aggregate. Output is Parquet on the named volume `spark_data` (Delta on MinIO follows in Task 5):
+
+| Query (= checkpoint dir) | Reads | Writes (under `/data/lake`) |
+|---|---|---|
+| `changes_customers` / `changes_products` / `changes_orders` | `shop.public.<table>` | `changes/<table>` (one row per CDC event, partitioned by `ingest_date`), `quarantine/<table>` (only if a message was rejected); `changes_orders` also prints a 5-row orders sample per batch |
+| `order_flow_1m` | the files of `changes/orders` | `agg/order_flow_1m` (one row per closed 1-minute window, final ≈ 2.5–3 min after the minute ends) + console |
+| `order_flow_1m_console` | same | console only (live, still-open windows); persists nothing |
+
+Checkpoints: `/data/checkpoints/<query>`. Output and checkpoints share the volume, so they survive `docker compose
+down` and are removed together by `down -v` or `make spark-reset`. Memory: `mem_limit 2g`, driver heap 768 MB
+(`SPARK_DRIVER_MEMORY`), glibc `MALLOC_ARENA_MAX=2` (image), typically 1.2–1.5 GB used. Note: the Spark image's Python is 3.10 (ADR 0004 exception to the
+3.11 convention; it applies to `spark/` only).
+
+**Watch it.**
+- `docker compose ps spark` → `(healthy)`. The healthcheck (`spark/app/healthcheck.py`) fails only when a query stops
+  reporting progress for 60 s (hung driver); waiting for Schema Registry subjects counts as healthy.
+- `make spark-logs`: one `start spark=3.5.9 topics=… lake_root=… checkpoint_root=… …` line, then per query and batch
+  `progress query=<name> batch=<n> input=<n> written=<n> quarantined=<n> tombstones=<n> duration_ms=<n>`
+  (`order_flow_1m`: `… windows=<n> watermark=<UTC> …`), plus the console order flow. Spark's own logging is at WARN
+  (`spark/conf/log4j2.properties`); the log is rotated (10 MB × 3).
+- Spark UI: <http://localhost:4040> → **Structured Streaming** tab (all queries, input rate, batch durations).
+
+**Read the output.** `make spark-sql` runs Spark SQL in a **throwaway** container of the same image and volume
+(`local[1]`, 512 MB, UI off, UTC) – never `exec` into the running job, a second JVM there would share its 2 GB limit.
+Put the query in single quotes so the shell leaves the backticks alone:
+```bash
+make spark-sql Q='SELECT cdc_op, count(*) FROM parquet.`/data/lake/changes/orders` GROUP BY 1 ORDER BY 1'
+make spark-sql Q='SELECT order_id, status, prev_status, status_transition, total_amount, cdc_op, cdc_source_ts
+                  FROM parquet.`/data/lake/changes/orders` ORDER BY kafka_offset DESC LIMIT 10'
+make spark-sql Q='SELECT window_start, new_orders_cnt, new_orders_amount, to_paid_cnt, to_shipped_cnt, purged_cnt, events_cnt
+                  FROM parquet.`/data/lake/agg/order_flow_1m` ORDER BY window_start DESC LIMIT 10'
+make spark-sql Q='SELECT quarantine_reason_code, count(*) FROM parquet.`/data/lake/quarantine/orders` GROUP BY 1'
+make spark-sql                    # interactive spark-sql> shell, same settings
+```
+A `[PATH_NOT_FOUND]` error for `quarantine/<table>` means nothing was quarantined yet (the path is created by the
+first rejected message). The same files can be read by any Parquet reader from a container that mounts `spark_data`.
+
+**Reset (`make spark-reset`).** Stops the job, deletes `/data/lake`, `/data/checkpoints` (and `/data/t4test`) in a
+one-shot container, starts the job again; it then rebuilds everything from `earliest` (Kafka keeps 7 days). Outputs
+and checkpoints of **all** queries are always reset together: the order-flow queries read the files of
+`changes/orders`, so a partial reset would leave them pointing at deleted files. Needed after:
+- any change of the output schema or format, of `SPARK_WINDOW`/`SPARK_WATERMARK`, of the shuffle partitions, or of the
+  topic of an existing table;
+- an upstream column add (Task 2 E8) – old and new Parquet files then differ; alternatively read once with
+  `--conf spark.sql.parquet.mergeSchema=true` in the interactive form;
+- a breaking upstream change (full CDC reset), or Kafka wiped while the checkpoints were kept: the job stops with a
+  `failOnDataLoss` error (offsets in the checkpoint no longer exist) and restart-loops until the reset;
+- a Spark outage longer than Kafka's 7-day retention (same error).
+
+**Spark runbook / troubleshooting**
+- **Delivery.** A graceful `docker compose stop spark` drains the running batches (up to 60 s) and writes no
+  duplicates. After a hard kill (`kill -9`, OOM, power loss) the one batch in flight may be written twice as
+  **byte-identical** rows: read with `SELECT DISTINCT` or deduplicate on (`kafka_topic`, `kafka_partition`,
+  `kafka_offset`); the aggregate may hold a window twice with identical values (dedupe on `window_start`). Task 5
+  (Delta) makes the writes idempotent.
+- **`WARNING quarantine query=… count=<n> reasons=<code>=<n>`** → `n` messages could not become change rows (e.g.
+  `magic_byte` = not Confluent AVRO, `avro_decode_error`, `cast_failed`, `unknown_schema_id`); the raw bytes and the
+  reason are in `quarantine/<table>`, the job goes on. Find the cause with the query above.
+- **`ERROR new schema id <id> for <subject>, restarting to rebuild the decoder`** → expected once per schema evolution:
+  the job exits 1, Docker restarts it (~40–60 s) and it picks up the new schema. Nothing is skipped.
+- **`WARNING schema registry unreachable (…), retry in <s> s`** / **`waiting for schema registry subject …`** → SR is
+  down or the connector has not produced yet; the job waits by itself (`docker compose ps schema-registry`,
+  `make cdc-status`). A running job does not need SR unless a new schema id arrives.
+- **`spark` stays `Exited (137)` after `docker compose kill spark`** → Docker treats a kill as a manual stop and does
+  not apply `unless-stopped`: `docker compose start spark`. It resumes from the checkpoints (no data loss; at most the
+  in-flight batch is written twice, see "Delivery"). A crash inside the container (JVM OOM, exit 1/2) is restarted
+  automatically.
+- **Restart loop with exit code 2** and one line naming a variable → invalid setting in `.env` (`SPARK_*`); fix it,
+  then `docker compose up -d spark`. Exit code 1 = a query failed (the log names the query and the exception).
+- **`OOMKilled`** (`docker inspect -f '{{.State.OOMKilled}}' $(docker compose ps -q spark)`) → not expected (bounded
+  heap/metaspace/direct memory and malloc arenas); report it with `docker stats --no-stream` output. A JVM heap OOM
+  exits the container on purpose (`-XX:+ExitOnOutOfMemoryError`) and Docker restarts it.
+- **After `RESET_DATA=true`** (simulator) the change log holds two key generations, exactly like the Kafka topics (see
+  "`RESET_DATA` and Kafka"); compare with Postgres only from the generation start, and expect a burst of ~120
+  `new_orders_cnt` in one window.
+- **Build fails** with `sha256sum: WARNING: ... did NOT match` → a downloaded jar differs from `spark/jars.lock`; do not
+  edit the hash (ADR 0004 upgrade path). The first build needs Docker Hub + Maven Central; later starts do not.
+- `spark_data` is the named volume `mini-data-platform_spark_data`; Spark keeps no state in Kafka (no committed group
+  offsets) or in Schema Registry.
 
 ## Reading data from MinIO
 _To be completed in Task 5._
