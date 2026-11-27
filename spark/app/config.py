@@ -3,7 +3,14 @@
 An empty string counts as "not set" (same rule as the simulator and the consumer): compose passes optional overrides
 as `${SPARK_X:-}`, and an empty value must fall back to the code default instead of failing validation.
 `LAKE_ROOT` and `CHECKPOINT_ROOT` are required on purpose: AC16 forbids a path default in job code.
-No secrets in Task 4, so the whole effective configuration may be logged.
+
+Task 5 (ADR 0005 sections 3, 5.5, 6, 8): the lake lives on `s3a://`. The S3 credentials are read by the AWS SDK from
+`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` in the process env (EnvironmentVariableCredentialsProvider). This module
+only checks that both are PRESENT and never copies their values into `Config`, so a start-up line cannot contain them
+by construction (F12, AC22). `redact()` is a second guard for anything else that looks like a credential (e.g. a URL
+with user:password).
+
+Stdlib only (with `typemap`): the gold scheduler imports `load_gold_config` without pulling in PySpark.
 """
 
 from __future__ import annotations
@@ -23,6 +30,23 @@ _SR_URL = re.compile(r"^https?://[^/\s]+(/\S*)?$")
 _TOPIC = re.compile(r"^[A-Za-z0-9._-]+$")
 # Spark interval strings such as "1 minute", "2 minutes", "30 seconds"; Spark validates the details itself.
 _INTERVAL = re.compile(r"^[0-9]+ +(second|minute|hour)s?$")
+
+
+# Credential env names checked for presence only (ADR 0005 section 3); values are never read into Config.
+S3_CREDENTIAL_VARS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+OUTPUT_FORMATS = ("delta",)
+GOLD_INTERVAL_DEFAULT, GOLD_INTERVAL_MIN = 300, 30
+GOLD_TIMEOUT_DEFAULT, GOLD_TIMEOUT_MIN = 240, 30
+
+# `scheme://user:password@host` -> `scheme://***@host`; `password=x`, `secret.key=x`, `token: x` -> `...=***`.
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@")
+_SECRET_KV = re.compile(r"(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|token|access[._-]?key)[a-z0-9_.-]*)(\s*[=:]\s*)\S+")
+
+
+def redact(text: str) -> str:
+    """Mask anything credential-shaped in a log line (F12, AC22). Defence in depth: Config holds no secret."""
+    text = _URL_USERINFO.sub(r"\1***@", text)
+    return _SECRET_KV.sub(r"\1\2***", text)
 
 
 class ConfigError(ValueError):
@@ -52,8 +76,8 @@ class Config:
         return self.trigger == "availableNow"
 
     def summary(self, spark_version: str) -> str:
-        # S10 start-up line (binding wording; the ACs grep it).
-        return (
+        # S10 start-up line (binding wording; the ACs grep it). Redacted although Config holds no secret (AC22).
+        return redact(
             f"start spark={spark_version} topics={','.join(self.topics)} lake_root={self.lake_root} "
             f"checkpoint_root={self.checkpoint_root} format={self.output_format} trigger={self.trigger_desc} "
             f"starting_offsets={self.starting_offsets}"
@@ -123,6 +147,15 @@ def _root(env: Mapping[str, str], name: str) -> str:
     return value
 
 
+def _check_s3_credentials(env: Mapping[str, str], *roots: str) -> None:
+    """s3a roots need the SDK's env credentials. Presence only: the values stay in the process env (ADR 0005 s. 3)."""
+    if not any(root.startswith("s3a://") for root in roots):
+        return
+    for name in S3_CREDENTIAL_VARS:
+        if _get(env, name) is None:
+            raise ConfigError(f"{name} is required for an s3a:// LAKE_ROOT/CHECKPOINT_ROOT but not set")
+
+
 def load_config(env: Mapping[str, str]) -> Config:
     """Validate the environment and return the effective configuration (raises ConfigError)."""
     bootstrap = _required(env, "KAFKA_BOOTSTRAP_SERVERS")
@@ -136,6 +169,7 @@ def load_config(env: Mapping[str, str]) -> Config:
 
     lake_root = _root(env, "LAKE_ROOT")
     checkpoint_root = _root(env, "CHECKPOINT_ROOT")
+    _check_s3_credentials(env, lake_root, checkpoint_root)
 
     raw_topics = _get(env, "SPARK_TOPICS")
     topics = tuple(t.strip() for t in raw_topics.split(",") if t.strip()) if raw_topics else DEFAULT_TOPICS
@@ -165,7 +199,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         lake_root=lake_root,
         checkpoint_root=checkpoint_root,
         topics=topics,
-        output_format=_choice(env, "SPARK_OUTPUT_FORMAT", "parquet", ("parquet",)),
+        output_format=_choice(env, "SPARK_OUTPUT_FORMAT", "delta", OUTPUT_FORMATS),
         trigger=_choice(env, "SPARK_TRIGGER", "processingTime", TRIGGERS),
         trigger_interval_sec=_int(env, "SPARK_TRIGGER_INTERVAL_SEC", 10, 1),
         starting_offsets=_choice(env, "SPARK_STARTING_OFFSETS", "earliest", ("earliest", "latest")),
@@ -175,4 +209,40 @@ def load_config(env: Mapping[str, str]) -> Config:
         console_rows=_int(env, "SPARK_CONSOLE_ROWS", 5, 0),
         master=_get(env, "SPARK_MASTER") or "local[2]",
         log_level=log_level,
+    )
+
+
+# ---- gold batch job + scheduler (ADR 0005 sections 6, 8) ---------------------------------------------------------
+@dataclass(frozen=True)
+class GoldConfig:
+    lake_root: str
+    master: str
+    log_level: str
+    interval_sec: int
+    run_timeout_sec: int
+
+    def summary(self, spark_version: str) -> str:
+        # L11 "gold start" line (binding wording); never a credential.
+        return redact(f"gold start spark={spark_version} lake_root={self.lake_root} interval_sec={self.interval_sec}")
+
+
+def load_gold_config(env: Mapping[str, str]) -> GoldConfig:
+    """Shared by the scheduler (`app.gold_service`, no PySpark) and the run (`app.gold`), so both reject the same env
+    with the same exit-2 line before any JVM starts."""
+    lake_root = _root(env, "LAKE_ROOT")
+    _check_s3_credentials(env, lake_root)
+    interval = _int(env, "GOLD_INTERVAL_SEC", GOLD_INTERVAL_DEFAULT, GOLD_INTERVAL_MIN)
+    timeout = _int(env, "GOLD_RUN_TIMEOUT_SEC", GOLD_TIMEOUT_DEFAULT, GOLD_TIMEOUT_MIN)
+    if timeout >= interval:
+        # A run that may last as long as the interval would make the schedule meaningless (F6a 2, ADR 0005 s. 6).
+        raise ConfigError(f"GOLD_RUN_TIMEOUT_SEC must be < GOLD_INTERVAL_SEC ({interval}), got {timeout}")
+    log_level = (_get(env, "SPARK_LOG_LEVEL") or "INFO").upper()
+    if log_level not in LOG_LEVELS:
+        raise ConfigError(f"SPARK_LOG_LEVEL must be one of {'|'.join(LOG_LEVELS)}, got {env.get('SPARK_LOG_LEVEL')!r}")
+    return GoldConfig(
+        lake_root=lake_root,
+        master=_get(env, "SPARK_MASTER") or "local[2]",
+        log_level=log_level,
+        interval_sec=interval,
+        run_timeout_sec=timeout,
     )

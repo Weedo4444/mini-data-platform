@@ -14,8 +14,15 @@
 #      (`docker compose run consumer`), not with kafka-avro-console-consumer. Labels carry a `T3-` prefix because
 #      the Task 2 checks above use the same AC numbers for different criteria.
 #   5. Task 4 (spec task-4 AC19, ADR 0004): checks T4-AC3..T4-AC6, T4-AC8, T4-AC10, T4-AC17 on the running `spark`
-#      service, read with one-shot `compose run spark` spark-sql containers (never `exec` into the job).
-# It never stops services or resets data (Task 2 AC12-AC18/AC23, Task 3 AC9/AC12-AC15/AC18/AC22 are manual).
+#      service, read with one-shot `compose run spark` spark-sql containers (never `exec` into the job). Since Task 5
+#      they read the Delta bronze tables on MinIO (same contract, same assertions).
+#   6. Task 5 (spec task-5 AC25, ADR 0005): T5-AC1, T5-AC4 on the running stack; then a QUIET WINDOW: the simulator is
+#      stopped (and always started again, also on Ctrl-C/failure), after SMOKE_QUIET_SEC the lake must equal Kafka and
+#      Postgres exactly (T5-AC7 bronze, T5-AC9 silver), then one gold run is triggered like `make gold` (the gold
+#      service is stopped around a one-shot run and started again) and T5-AC11/T5-AC12 check gold. At the end
+#      T5-AC21 (memory, incl. a gold run) and T5-AC22 (no secret / PII in the logs).
+# Apart from the quiet window and the gold one-shot it never stops services or resets data (Task 2 AC12-AC18/AC23,
+# Task 3 AC9/AC12-AC15/AC18/AC22, Task 5 AC15-AC18 are manual).
 # Throwaway consumer groups (T3-AC11) are deleted again; the on-demand reads use assign() and leave no group.
 # F10 (ADR 0003 section 7): the Java AVRO console tools run as one-shot `compose run --rm --no-deps schema-registry`
 # containers with their own memory limit, never `exec` inside the running registry.
@@ -29,6 +36,9 @@
 #   SMOKE_T3_LATENCY_SEC    default 90 – how long the T3-AC11 consumer streams new events (>= 20 orders events)
 #   SMOKE_T0_MS             test knob only: override the "new events" anchor (a future value must make the
 #                           T0-anchored checks AC7/AC8/AC9/AC22 FAIL – that is how the check itself is tested)
+#   SMOKE_QUIET_SEC         default 60 – Task 5 quiet window: seconds between stopping the simulator and reading the
+#                           lake (>= Debezium capture + 2 Spark triggers of 10 s)
+#   BUCKET                  default lake – the lake bucket (= S3_BUCKET in .env)
 # Needs on the host: bash, docker compose, python3 (no jq, no host ports: everything runs through `compose exec`,
 # so the test also works for a second project whose host ports differ).
 set -u
@@ -36,6 +46,8 @@ set -u
 COMPOSE="${COMPOSE:-docker compose}"
 SMOKE_MIN_STREAM_SEC="${SMOKE_MIN_STREAM_SEC:-300}"
 SMOKE_READY_SEC="${SMOKE_READY_SEC:-300}"
+SMOKE_QUIET_SEC="${SMOKE_QUIET_SEC:-60}"
+BUCKET="${BUCKET:-lake}"
 CONNECTOR=shop-postgres-cdc
 TABLES="customers products orders"
 
@@ -43,6 +55,8 @@ TMP=$(mktemp -d)
 STATS_PID=""
 LAT_GROUP=""   # throwaway T3-AC11 group while it may exist; the exit trap deletes it if the test is interrupted
 LAT_RUN=""     # name of the T3-AC11 `compose run` container while it may still be running
+SIM_STOPPED="" # 1 while the Task 5 quiet window has the simulator stopped; the exit trap starts it again
+GOLD_STOPPED="" # 1 while the gold service is stopped for the one-shot gold run; the exit trap starts it again
 
 # Stops the sampler AND its running child (`docker stats` / `sleep`): killing only the subshell would orphan the
 # child. SIGSTOP first, so the loop cannot start a new child between the two kills.
@@ -70,6 +84,13 @@ delete_group() {
 
 cleanup() {
     stop_sampler
+    # Never leave the stack changed: an interrupted quiet window / gold one-shot restarts what it stopped.
+    if [ -n "$SIM_STOPPED" ]; then
+        $COMPOSE start simulator >/dev/null 2>&1 && echo "---- cleanup: started the simulator again"
+    fi
+    if [ -n "$GOLD_STOPPED" ]; then
+        $COMPOSE start gold >/dev/null 2>&1 && echo "---- cleanup: started the gold service again"
+    fi
     if [ -n "$LAT_RUN" ]; then
         # Stop the interrupted consumer FIRST (graceful: it commits and leaves the group). Deleting the group while
         # it still runs would fail, or be undone by its final commit, which re-creates the group.
@@ -89,7 +110,9 @@ trap cleanup EXIT
 
 # T3-AC20 needs the memory PEAK of schema-registry and the consumer containers over the whole test, so a background
 # sampler records `docker stats` every ~2 s from the start (both Task 2 and Task 3 reads happen in between).
-( while :; do docker stats --no-stream --format '{{.Name}};{{.MemUsage}};{{.MemPerc}}' >>"$TMP/stats.txt" 2>/dev/null; sleep 2; done ) &
+# `#sample <epoch>` separates the snapshots, so T5-AC21 can sum SIMULTANEOUS usage per snapshot (the older parsers
+# skip that line: it has no `;`).
+( while :; do echo "#sample $(date +%s)" >>"$TMP/stats.txt"; docker stats --no-stream --format '{{.Name}};{{.MemUsage}};{{.MemPerc}}' >>"$TMP/stats.txt" 2>/dev/null; sleep 2; done ) &
 STATS_PID=$!
 
 FAILS=0
@@ -658,7 +681,15 @@ info "Task 4 checks (Spark Structured Streaming)"
 SPARK_SQL() { $COMPOSE run --rm --no-deps -T --entrypoint /opt/spark/bin/spark-sql spark \
   --master 'local[1]' --driver-memory 512m --conf spark.ui.enabled=false \
   --conf spark.sql.session.timeZone=UTC -S -e "$1" 2>/dev/null; }
-P() { echo "parquet.\`/data/lake/$1\`"; }
+# Task 5 (ADR 0005 section 4): the change rows of Task 4 are now the Delta bronze tables on MinIO (same contract), so the
+# T4 checks keep their assertions and read delta.`s3a://lake/bronze/<table>` instead of parquet.`/data/lake/changes/…`.
+# Spec task-5 helpers: D = Delta path for SQL; MC = mc in a one-shot container of the MinIO image (root login from its
+# env, alias `local`); MCSH = several mc calls in ONE such container (saves a container start per call).
+D() { echo "delta.\`s3a://$BUCKET/$1\`"; }
+MC() { $COMPOSE run --rm --no-deps -T --entrypoint mc-local minio-init "$@"; }
+# shellcheck disable=SC2016  # expansion must happen in the container
+MCSH() { $COMPOSE run --rm --no-deps -T --entrypoint sh minio-init -c \
+  'mc alias set local "$MINIO_URL" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && '"$1"; }
 # ---------------------------------------------------------------------------------------------------------------------
 # Rows of the combined SQL result that start with label $1 (tab-separated), label removed.
 t4rows() { grep -P "^$1\t" "$TMP/t4.tsv" | cut -f2-; }
@@ -704,27 +735,28 @@ for l in open(sys.argv[1]):
 for t in sorted(last):
     print(t, last[t], " ".join("%s=%d" % kv for kv in sorted(ops[t].items())))
 PY
-qdirs=$($COMPOSE run --rm --no-deps -T --entrypoint sh spark -c \
-    'for t in customers products orders; do [ -d /data/lake/quarantine/$t ] && echo $t; done' 2>/dev/null | tr -d '\r')
+# Quarantine tables exist only after the first rejected message: query only those that have a Delta log.
+qdirs=$(MCSH "for t in customers products orders; do mc stat local/$BUCKET/bronze/quarantine/\$t/_delta_log/00000000000000000000.json >/dev/null 2>&1 && echo \$t; done" \
+    2>/dev/null | tr -d '\r')
 q=""
 for t in $TABLES; do
-    printf '%s\n' "$qdirs" | grep -qx "$t" && q="$q SELECT 'q', '$t', count(*) FROM $(P quarantine/$t);"
+    printf '%s\n' "$qdirs" | grep -qx "$t" && q="$q SELECT 'q', '$t', count(*) FROM $(D bronze/quarantine/$t);"
     last=$(awk -v t="$t" '$1 == t {print $2}' "$TMP/t4-ref.txt"); last=${last:--1}
-    q="$q SELECT 'cnt', '$t', count(*), count(DISTINCT kafka_offset), min(kafka_offset), max(kafka_offset) FROM $(P changes/$t);"
-    q="$q SELECT 'ops', '$t', concat_ws(' ', sort_array(collect_list(concat(cdc_op, '=', n)))) FROM (SELECT cdc_op, count(*) n FROM $(P changes/$t) WHERE kafka_offset <= $last GROUP BY cdc_op);"
-    q="$q SELECT 'snap', '$t', count(*) FROM $(P changes/$t) WHERE cdc_is_snapshot <> (cdc_op = 'r');"
+    q="$q SELECT 'cnt', '$t', count(*), count(DISTINCT kafka_offset), min(kafka_offset), max(kafka_offset) FROM $(D bronze/$t);"
+    q="$q SELECT 'ops', '$t', concat_ws(' ', sort_array(collect_list(concat(cdc_op, '=', n)))) FROM (SELECT cdc_op, count(*) n FROM $(D bronze/$t) WHERE kafka_offset <= $last GROUP BY cdc_op);"
+    q="$q SELECT 'snap', '$t', count(*) FROM $(D bronze/$t) WHERE cdc_is_snapshot <> (cdc_op = 'r');"
 done
-q="$q SELECT 'types_o', typeof(unit_price), typeof(total_amount), typeof(order_ts), typeof(updated_ts), typeof(order_id), typeof(is_gift), typeof(cdc_source_ts) FROM $(P changes/orders) LIMIT 1;"
-q="$q SELECT 'types_p', typeof(weight_kg), typeof(created_ts) FROM $(P changes/products) LIMIT 1;"
-q="$q SELECT 'nulls_o', count(*) FROM $(P changes/orders) WHERE order_ts IS NULL OR updated_ts IS NULL OR unit_price IS NULL OR total_amount IS NULL OR status IS NULL;"
-q="$q SELECT 'nulls_p', count(*) FROM $(P changes/products) WHERE unit_price IS NULL OR weight_kg IS NULL OR created_ts IS NULL;"
+q="$q SELECT 'types_o', typeof(unit_price), typeof(total_amount), typeof(order_ts), typeof(updated_ts), typeof(order_id), typeof(is_gift), typeof(cdc_source_ts) FROM $(D bronze/orders) LIMIT 1;"
+q="$q SELECT 'types_p', typeof(weight_kg), typeof(created_ts) FROM $(D bronze/products) LIMIT 1;"
+q="$q SELECT 'nulls_o', count(*) FROM $(D bronze/orders) WHERE order_ts IS NULL OR updated_ts IS NULL OR unit_price IS NULL OR total_amount IS NULL OR status IS NULL;"
+q="$q SELECT 'nulls_p', count(*) FROM $(D bronze/products) WHERE unit_price IS NULL OR weight_kg IS NULL OR created_ts IS NULL;"
 c_end=$(offset_of "$t4_ends" shop.public.customers); c_end=${c_end:-0}
-q="$q SELECT 'city', count_if(city IS NULL), count_if(city = '') FROM $(P changes/customers);"
-q="$q SELECT 'city_now', count(*) FROM (SELECT city, cdc_op, row_number() OVER (PARTITION BY customer_id ORDER BY kafka_offset DESC) rn FROM $(P changes/customers) WHERE kafka_offset < $c_end) WHERE rn = 1 AND cdc_op <> 'd' AND city IS NULL;"
-q="$q SELECT 'trans', coalesce(status_transition, 'NULL'), count(*), min(status_dwell_sec) FROM $(P changes/orders) WHERE cdc_op = 'u' GROUP BY 2 ORDER BY 2;"
-q="$q SELECT 'amount_bad', count(*) FROM $(P changes/orders) WHERE is_amount_ok = false;"
-q="$q SELECT 'purge_bad', count(*) FROM $(P changes/orders) WHERE cdc_op = 'd' AND status <> 'CANCELLED';"
-q="$q SELECT 'fresh', percentile_approx(unix_millis(ingest_ts) - unix_millis(cdc_source_ts), 0.95), count(*) FROM $(P changes/orders) WHERE cdc_source_ts >= timestamp_millis($T0_MS) AND cdc_op <> 'r';"
+q="$q SELECT 'city', count_if(city IS NULL), count_if(city = '') FROM $(D bronze/customers);"
+q="$q SELECT 'city_now', count(*) FROM (SELECT city, cdc_op, row_number() OVER (PARTITION BY customer_id ORDER BY kafka_offset DESC) rn FROM $(D bronze/customers) WHERE kafka_offset < $c_end) WHERE rn = 1 AND cdc_op <> 'd' AND city IS NULL;"
+q="$q SELECT 'trans', coalesce(status_transition, 'NULL'), count(*), min(status_dwell_sec) FROM $(D bronze/orders) WHERE cdc_op = 'u' GROUP BY 2 ORDER BY 2;"
+q="$q SELECT 'amount_bad', count(*) FROM $(D bronze/orders) WHERE is_amount_ok = false;"
+q="$q SELECT 'purge_bad', count(*) FROM $(D bronze/orders) WHERE cdc_op = 'd' AND status <> 'CANCELLED';"
+q="$q SELECT 'fresh', percentile_approx(unix_millis(ingest_ts) - unix_millis(cdc_source_ts), 0.95), count(*) FROM $(D bronze/orders) WHERE cdc_source_ts >= timestamp_millis($T0_MS) AND cdc_op <> 'r';"
 SPARK_SQL "$q" >"$TMP/t4.tsv"
 
 # T4-AC4 – completeness: per table count = distinct = max - min + 1 (0 gaps, 0 duplicates), min = log start offset,
@@ -790,6 +822,186 @@ else
     fail T4-AC10 "p95=${f_p95:-<none>} ms over ${f_n:-0} orders events since T0 (need >= $T4_AC10_MIN_EVENTS events, <= 30000 ms)"
 fi
 
+# ==== 6. Task 5 checks (spec task-5 AC25: T5-AC1, T5-AC4, T5-AC7, T5-AC9, T5-AC11, T5-AC12, T5-AC21, T5-AC22) =========
+# ADR 0005. MinIO is read with mc in one-shot containers of the MinIO image (MC/MCSH), the lake with one-shot spark-sql
+# containers; never `exec` into a running JVM.
+info "Task 5 checks (MinIO + Delta lake)"
+MINIO_RELEASE=RELEASE.2025-10-15T17-29-55Z
+MINIO_COMMIT=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+MC_RELEASE=RELEASE.2025-08-13T08-35-41Z
+MC_COMMIT=7394ce0dd2a80935aded936b09fa12cbb3cb8096
+# Rows of the combined Task 5 SQL result that start with label $1 (tab-separated), label removed.
+t5rows() { grep -P "^$1\t" "$TMP/t5.tsv" | cut -f2-; }
+
+# T5-AC1 – MinIO up and pinned (local build of the pinned source), init done, bucket exists
+ac1_ps=$($COMPOSE ps -a --format '{{.Service}}={{.State}}/{{.Health}}/{{.ExitCode}}' minio minio-init 2>/dev/null | sort | tr '\n' ' ')
+ac1_images=$($COMPOSE config --images 2>/dev/null)
+ac1_bad=$(printf '%s\n' "$ac1_images" | grep -ciE ':latest|bitnami')
+ac1_minio_img=$(printf '%s\n' "$ac1_images" | grep -i minio | sort -u | tr '\n' ' ')
+ac1_srv=$($COMPOSE run --rm --no-deps -T --entrypoint minio minio --version 2>/dev/null | head -n 1)
+ac1_cli=$($COMPOSE run --rm --no-deps -T --entrypoint mc minio --version 2>/dev/null | head -n 1)
+ac1_init=$($COMPOSE logs --no-log-prefix minio-init 2>/dev/null | tail -n 1)
+ac1_ls=$(MC ls local/ 2>/dev/null | awk '{print $NF}' | tr '\n' ' ')
+if [ "$ac1_ps" = "minio-init=exited//0 minio=running/healthy/0 " ] && [ "$ac1_bad" = 0 ] \
+   && [ "$ac1_minio_img" = "mini-data-platform-minio:$MINIO_RELEASE " ] \
+   && printf '%s' "$ac1_srv" | grep -qF "$MINIO_RELEASE (commit-id=$MINIO_COMMIT)" \
+   && printf '%s' "$ac1_cli" | grep -qF "$MC_RELEASE (commit-id=$MC_COMMIT)" \
+   && printf '%s' "$ac1_init" | grep -q "^minio-init ok bucket=$BUCKET " \
+   && printf '%s' "$ac1_ls" | grep -qE "(^| )$BUCKET/( |$)"; then
+    pass T5-AC1 "$ac1_ps| images :latest/bitnami=0, minio image=$ac1_minio_img| $ac1_srv | $ac1_cli | init: $ac1_init | buckets: $ac1_ls"
+else
+    fail T5-AC1 "ps=[$ac1_ps] latest/bitnami=$ac1_bad minio_image=[$ac1_minio_img] server=[$ac1_srv] client=[$ac1_cli] init_last_line=[$ac1_init] buckets=[$ac1_ls]"
+fi
+
+# T5-AC4 – lake layout: bronze/ silver/ gold/ _checkpoints/; every table has a Delta log with commits; one checkpoint
+# dir per streaming query. Any commit file counts (Delta's log cleanup removes old commit files after 30 days).
+T5_TABLES="bronze/customers bronze/products bronze/orders silver/customers silver/products silver/orders
+gold/dim_customer gold/dim_product gold/dim_date gold/fact_orders gold/agg_daily_sales gold/agg_order_flow_1m"
+T5_QUERIES="changes_customers changes_orders changes_products order_flow_1m order_flow_1m_console"
+ac4_out=$(MCSH "b=local/$BUCKET
+echo \"top \$(mc ls \$b/ | awk '{print \$NF}' | tr '\n' ' ')\"
+for t in $(echo $T5_TABLES); do
+  if mc ls \$b/\$t/_delta_log/ 2>/dev/null | grep -q '[0-9]\\{20\\}\\.json\$'; then echo \"tbl \$t ok\"; else echo \"tbl \$t missing\"; fi
+done
+echo \"ckpt \$(mc ls \$b/_checkpoints/ | awk '{print \$NF}' | tr -d / | sort | tr '\n' ' ')\"" 2>/dev/null | tr -d '\r')
+ac4_top=$(printf '%s\n' "$ac4_out" | sed -n 's/^top //p')
+ac4_missing=$(printf '%s\n' "$ac4_out" | awk '$1 == "tbl" && $3 != "ok" {printf "%s ", $2}')
+ac4_ntbl=$(printf '%s\n' "$ac4_out" | awk '$1 == "tbl" && $3 == "ok"' | wc -l)
+ac4_ckpt=$(printf '%s\n' "$ac4_out" | sed -n 's/^ckpt //p')
+ac4_ok=1
+for p in bronze/ silver/ gold/ _checkpoints/; do printf '%s' "$ac4_top" | grep -qE "(^| )$p( |$)" || ac4_ok=0; done
+[ "$ac4_ntbl" = 12 ] && [ -z "$ac4_missing" ] || ac4_ok=0
+[ "$ac4_ckpt" = "$(echo $T5_QUERIES) " ] || ac4_ok=0
+if [ "$ac4_ok" = 1 ]; then
+    pass T5-AC4 "top: $ac4_top| 12 Delta tables with _delta_log | checkpoints: $ac4_ckpt"
+else
+    fail T5-AC4 "top=[$ac4_top] tables_ok=$ac4_ntbl/12 missing=[$ac4_missing] checkpoints=[$ac4_ckpt] (want [$T5_QUERIES])"
+fi
+
+# ---- quiet window: the simulator is stopped, so Postgres, Kafka and the lake must agree EXACTLY ------------------------
+info "Task 5 quiet window: stopping the simulator for ${SMOKE_QUIET_SEC}s (it is started again afterwards)"
+SIM_STOPPED=1
+$COMPOSE stop simulator >/dev/null 2>&1
+sleep "$SMOKE_QUIET_SEC"
+t5_ends=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -1 2>/dev/null)
+t5_starts=$(KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -2 2>/dev/null)
+PSQL >"$TMP/t5-pg.txt" 2>&1 <<'SQL'
+SELECT 'o', count(*), count(DISTINCT order_id), sum(order_id), sum(total_amount), sum((extract(epoch FROM updated_ts)*1000000)::bigint) FROM orders;
+SELECT 'os', string_agg(status || '=' || n, ' ' ORDER BY status) FROM (SELECT status, count(*) n FROM orders GROUP BY 1) s;
+SELECT 'c', count(*), count(DISTINCT customer_id), sum(customer_id), count(*) FILTER (WHERE city IS NULL) FROM customers;
+SELECT 'p', count(*), count(DISTINCT product_id), sum(product_id) FROM products;
+SELECT 'rev', count(*), sum(total_amount) FILTER (WHERE status <> 'CANCELLED') FROM orders;
+SQL
+pgrow() { sed -n "s/^$1|//p" "$TMP/t5-pg.txt" | tr '|' ' '; }
+
+# One gold run like `make gold`: the service is stopped first (single writer per gold table, ADR 0005 section 6) and
+# stays stopped until the gold tables are read below (its boot run would rewrite them meanwhile).
+info "Task 5: one gold run (gold service stopped around a one-shot run)"
+GOLD_STOPPED=1
+$COMPOSE stop gold >/dev/null 2>&1
+gold_t0=$(date +%s)
+$COMPOSE run --rm --no-deps -T gold python3 -m app.gold >"$TMP/gold.log" 2>&1
+gold_rc=$?
+gold_s=$(( $(date +%s) - gold_t0 ))
+gold_line=$(grep -m1 -oE 'gold run status=[a-z]+.*' "$TMP/gold.log" | cut -c1-400)
+
+# Every Task 5 SQL in ONE spark-sql container (one JVM start): bronze, silver and gold of the same quiet state.
+qdirs=$(MCSH "for t in customers products orders; do mc stat local/$BUCKET/bronze/quarantine/\$t/_delta_log/00000000000000000000.json >/dev/null 2>&1 && echo \$t; done" \
+    2>/dev/null | tr -d '\r')
+q=""
+for t in $TABLES; do
+    printf '%s\n' "$qdirs" | grep -qx "$t" && q="$q SELECT 'q', '$t', count(*) FROM $(D bronze/quarantine/$t);"
+    q="$q SELECT 'cnt', '$t', count(*), count(DISTINCT kafka_offset), min(kafka_offset), max(kafka_offset) FROM $(D bronze/$t);"
+done
+q="$q SELECT 'o', count(*), count(DISTINCT order_id), sum(order_id), sum(total_amount), sum(unix_micros(updated_ts)) FROM $(D silver/orders);"
+q="$q SELECT 'os', concat_ws(' ', sort_array(collect_list(concat(status, '=', n)))) FROM (SELECT status, count(*) n FROM $(D silver/orders) GROUP BY 1);"
+q="$q SELECT 'c', count(*), count(DISTINCT customer_id), sum(customer_id), count_if(city IS NULL) FROM $(D silver/customers);"
+q="$q SELECT 'p', count(*), count(DISTINCT product_id), sum(product_id) FROM $(D silver/products);"
+q="$q SELECT 'purged_in_silver', count(*) FROM $(D silver/orders) s JOIN (SELECT order_id FROM (SELECT order_id, cdc_op, row_number() OVER (PARTITION BY order_id ORDER BY kafka_offset DESC) rn FROM $(D bronze/orders)) WHERE rn = 1 AND cdc_op = 'd') d USING (order_id);"
+q="$q SELECT 'dims', (SELECT count(*) FROM $(D gold/dim_customer)), (SELECT count(*) FROM $(D silver/customers)), (SELECT count(*) FROM $(D gold/dim_product)), (SELECT count(*) FROM $(D silver/products)), (SELECT count_if(customer_key = -1) FROM $(D gold/dim_customer)), (SELECT count_if(product_key = -1) FROM $(D gold/dim_product));"
+q="$q SELECT 'date', count(*), min(date_key), max(date_key) FROM $(D gold/dim_date);"
+q="$q SELECT 'orphans', count(*) FROM $(D gold/fact_orders) f LEFT JOIN $(D gold/dim_customer) c ON f.customer_key = c.customer_key LEFT JOIN $(D gold/dim_product) p ON f.product_key = p.product_key LEFT JOIN $(D gold/dim_date) d ON f.order_date_key = d.date_key WHERE c.customer_key IS NULL OR p.product_key IS NULL OR d.date_key IS NULL;"
+q="$q SELECT 'unknown', count(*) FROM $(D gold/fact_orders) WHERE customer_key = -1 OR product_key = -1;"
+q="$q SELECT 'fact', count(*), count(DISTINCT order_id) FROM $(D gold/fact_orders);"
+q="$q SELECT 'created', count(DISTINCT order_id) FROM $(D bronze/orders) WHERE cdc_op IN ('r', 'c');"
+q="$q SELECT 'agg', sum(orders_cnt), sum(cancelled_cnt), sum(revenue_amount) FROM $(D gold/agg_daily_sales);"
+q="$q SELECT 'factk', count(*), sum(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), sum(revenue_amount), count_if(is_purged), count_if(NOT is_purged) FROM $(D gold/fact_orders);"
+q="$q SELECT 'rate_type', typeof(cancellation_rate) FROM $(D gold/agg_daily_sales) LIMIT 1;"
+q="$q SELECT 'day_agg', order_date_key, orders_cnt, cancelled_cnt, cancellation_rate, revenue_amount FROM $(D gold/agg_daily_sales) ORDER BY 1 DESC LIMIT 1;"
+q="$q SELECT 'day_fact', order_date_key, count(*), count_if(status = 'CANCELLED'), cast(round(cast(count_if(status = 'CANCELLED') AS decimal(20,0)) / count(*), 4) AS decimal(5,4)), sum(revenue_amount) FROM $(D gold/fact_orders) GROUP BY 1 ORDER BY 1 DESC LIMIT 1;"
+SPARK_SQL "$q" >"$TMP/t5.tsv"
+
+GOLD_STOPPED=""
+$COMPOSE start gold >/dev/null 2>&1 || info "could not start the gold service again"
+SIM_STOPPED=""
+$COMPOSE start simulator >/dev/null 2>&1 || info "could not start the simulator again"
+info "Task 5 quiet window over: simulator and gold service started again"
+
+# T5-AC7 – bronze completeness in the quiet state: per table count = distinct = max - min + 1, min = log start offset,
+# max + 1 = end offset (exact: nothing was written during the window); 0 quarantined rows
+ac7_ok=1; ac7_msg=""
+for t in $TABLES; do
+    read -r n nd mn mx <<<"$(t5rows cnt | awk -F'\t' -v t="$t" '$1 == t {print $2, $3, $4, $5}')"
+    qn=$(t5rows q | awk -F'\t' -v t="$t" '$1 == t {print $2}'); qn=${qn:-0}
+    e=$(offset_of "$t5_ends" "shop.public.$t"); ls=$(offset_of "$t5_starts" "shop.public.$t")
+    if [ -n "${n:-}" ] && [ "$n" = "$nd" ] && [ "$n" = "$((mx - mn + 1))" ] && [ "$mn" = "${ls:-x}" ] \
+       && [ "$((mx + 1))" = "${e:-x}" ] && [ "$qn" = 0 ] 2>/dev/null; then
+        ac7_msg="$ac7_msg $t:n=$n,offsets=$mn..$mx,end=$e,quarantine=$qn"
+    else
+        ac7_ok=0; ac7_msg="$ac7_msg $t:[n=${n:-} distinct=${nd:-} min=${mn:-} (log start $ls) max=${mx:-} end=$e quarantine=$qn]"
+    fi
+done
+if [ "$ac7_ok" = 1 ]; then pass T5-AC7 "bronze = Kafka exactly (0 gaps, 0 duplicates):$ac7_msg"; else fail T5-AC7 "$ac7_msg"; fi
+
+# T5-AC9 (+ AC10) – silver = Postgres exactly: counts, distinct PKs, PK sums, exact decimal sum, microsecond checksum,
+# status mix, null cities; no order whose last event is a purge is left in silver
+ac9_ok=1; ac9_msg=""
+for k in o os c p; do
+    s_val=$(t5rows "$k" | tr '\t' ' '); p_val=$(pgrow "$k")
+    if [ -n "$s_val" ] && [ "$s_val" = "$p_val" ]; then
+        ac9_msg="$ac9_msg | $k: $s_val"
+    else
+        ac9_ok=0; ac9_msg="$ac9_msg | $k: silver=[$s_val] pg=[$p_val]"
+    fi
+done
+read -r so_n so_nd _ <<<"$(t5rows o | tr '\t' ' ')"
+[ -n "${so_n:-}" ] && [ "$so_n" = "$so_nd" ] || ac9_ok=0
+purged_left=$(t5rows purged_in_silver)
+[ "$purged_left" = 0 ] || ac9_ok=0
+if [ "$ac9_ok" = 1 ]; then
+    pass T5-AC9 "silver = PG$ac9_msg | purged orders left in silver: $purged_left"
+else
+    fail T5-AC9 "${ac9_msg# | } | purged orders left in silver: ${purged_left:-<none>} (orders o=count,distinct,sum(id),sum(total),sum(micros))"
+fi
+
+# T5-AC11 – gold star schema integrity on the quiet silver: run ok, dims = silver + 1 unknown member, dim_date range,
+# 0 orphans, 0 facts on the unknown member, fact = every order ever created (purged included)
+read -r dc sc dp sp dcu dpu <<<"$(t5rows dims | tr '\t' ' ')"
+date_row=$(t5rows date | tr '\t' ' '); orphans=$(t5rows orphans); unknown=$(t5rows unknown)
+read -r fn fnd <<<"$(t5rows fact | tr '\t' ' ')"; created=$(t5rows created)
+if [ "$gold_rc" = 0 ] && printf '%s' "$gold_line" | grep -q '^gold run status=ok' \
+   && [ -n "${dc:-}" ] && [ "$dc" = "$(( ${sc:-0} + 1 ))" ] && [ "$dp" = "$(( ${sp:-0} + 1 ))" ] && [ "$dcu" = 1 ] && [ "$dpu" = 1 ] \
+   && [ "$date_row" = "1461 20240101 20271231" ] && [ "$orphans" = 0 ] && [ "$unknown" = 0 ] \
+   && [ -n "${fn:-}" ] && [ "$fn" = "$fnd" ] && [ "$fn" = "${created:-x}" ] 2>/dev/null; then
+    pass T5-AC11 "gold one-shot rc=0 in ${gold_s}s | dim_customer=$dc (silver $sc + 1) dim_product=$dp (silver $sp + 1) | dim_date: $date_row | orphans=0 unknown-member facts=0 | fact=$fn = orders created=$created"
+else
+    fail T5-AC11 "gold rc=$gold_rc line=[${gold_line:-<none>}] dims=[$dc/$sc $dp/$sp unknown $dcu/$dpu] dim_date=[$date_row] orphans=$orphans unknown_facts=$unknown fact=[$fn distinct $fnd] created=$created | log: $(grep -E 'ERROR|Traceback|WARNING' "$TMP/gold.log" | head -n 3 | tr '\n' ' ' | cut -c1-300)"
+fi
+
+# T5-AC12 – gold KPIs reconcile: agg totals = fact totals; revenue = PG non-cancelled sum exactly; facts not purged =
+# PG orders; orders_cnt total = PG orders + purged; cancellation_rate decimal(5,4); newest day identical in agg and fact
+read -r ag_n ag_c ag_r <<<"$(t5rows agg | tr '\t' ' ')"
+read -r fk_n fk_c fk_r fk_purged fk_live <<<"$(t5rows factk | tr '\t' ' ')"
+read -r pg_n pg_rev <<<"$(pgrow rev)"
+rate_type=$(t5rows rate_type); day_agg=$(t5rows day_agg | tr '\t' ' '); day_fact=$(t5rows day_fact | tr '\t' ' ')
+if [ -n "${ag_n:-}" ] && [ "$ag_n" = "$fk_n" ] && [ "$ag_c" = "$fk_c" ] && [ "$ag_r" = "$fk_r" ] \
+   && [ "$ag_r" = "${pg_rev:-x}" ] && [ "$fk_live" = "${pg_n:-x}" ] && [ "$ag_n" = "$(( ${pg_n:-0} + ${fk_purged:-0} ))" ] \
+   && [ "$rate_type" = "decimal(5,4)" ] && [ -n "$day_agg" ] && [ "$day_agg" = "$day_fact" ] 2>/dev/null; then
+    pass T5-AC12 "agg = fact: orders=$ag_n cancelled=$ag_c revenue=$ag_r = PG non-cancelled sum | not purged=$fk_live = PG orders, purged=$fk_purged | rate $rate_type | newest day: $day_agg"
+else
+    fail T5-AC12 "agg=[$ag_n $ag_c $ag_r] fact=[$fk_n $fk_c $fk_r purged=$fk_purged live=$fk_live] pg=[orders=$pg_n revenue=$pg_rev] rate_type=$rate_type day agg=[$day_agg] fact=[$day_fact]"
+fi
+
 # T3-AC20 – resources: peak memory over the whole test (sampler started at the top), explicit consumer limit,
 # no OOM kill anywhere in the project.
 stop_sampler
@@ -851,6 +1063,84 @@ if [ "${spark_limit:-0}" -gt 0 ] && [ "${sp_mib%.*}" -gt 0 ] && python3 -c 'impo
     pass T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% of mem_limit $((spark_limit / 1048576))MiB (< 90%) | stack peak ${stack_mib}MiB over $n_svc services (<= 6144) | OOMKilled=0"
 else
     fail T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% mem_limit=${spark_limit:-<none>} | stack peak ${stack_mib}MiB over $n_svc services | OOMKilled containers=$ooms"
+fi
+
+# T5-AC21 – resources with the lake (ADR 0005 section 7): spark, minio and gold peaks < 90 % of their own mem_limit
+# (docker's MemPerc is relative to the container limit), a gold JVM run was actually sampled (gold > 300 MiB, the
+# scheduler alone is ~30 MiB), and the whole stack's SIMULTANEOUS usage (sum per `#sample` snapshot over the services
+# plus the gold one-shot container) stays <= 6 GiB, also while a gold run is active. No OOM kill.
+ac21=$(python3 -c '
+import sys, re, collections
+path, prefix = sys.argv[1], sys.argv[2]
+UNIT = {"B": 1 / 2**20, "KiB": 1 / 1024, "kB": 1 / 1024, "MiB": 1, "MB": 1, "GiB": 1024, "GB": 1024}
+def mib(text):
+    m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", text.strip())
+    return float(m.group(1)) * UNIT.get(m.group(2), 1) if m else 0.0
+svc_re = re.compile(re.escape(prefix) + r"-([a-z-]+?)-[0-9]+")
+gold_run_re = re.compile(re.escape(prefix) + r"-gold-run-[0-9a-f]+")
+pct = collections.defaultdict(float); peak = collections.defaultdict(float)
+samples, cur = [], None
+for line in open(path):
+    line = line.strip()
+    if line.startswith("#sample"):
+        cur = {}; samples.append(cur); continue
+    parts = line.split(";")
+    if len(parts) != 3 or cur is None: continue
+    name, usage, p = parts
+    m = svc_re.fullmatch(name)
+    role = m.group(1) if m else ("gold" if gold_run_re.fullmatch(name) else None)
+    if role is None: continue          # other one-shots (spark-sql, consumer, mc) are test tooling, not the stack
+    used = mib(usage.split("/")[0])
+    cur[name] = used
+    peak[role] = max(peak[role], used); pct[role] = max(pct[role], float(p.rstrip("%") or 0))
+GOLD_ACTIVE = 300.0
+sim = max((sum(s.values()) for s in samples), default=0.0)
+gold_samples = [s for s in samples if any(("-gold-" in n) and v > GOLD_ACTIVE for n, v in s.items())]
+sim_gold = max((sum(s.values()) for s in gold_samples), default=0.0)
+print("%.1f %.0f %.1f %.0f %.1f %.0f %.0f %.0f %d %d" % (pct["spark"], peak["spark"], pct["minio"], peak["minio"],
+      pct["gold"], peak["gold"], sim, sim_gold, len(gold_samples), len(samples)))' \
+    "$TMP/stats.txt" "${spark_name%-spark-*}" 2>/dev/null)
+read -r a_sp_pct a_sp a_mi_pct a_mi a_go_pct a_go a_sim a_sim_gold a_gold_n a_n <<<"${ac21:-0 0 0 0 0 0 0 0 0 0}"
+minio_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q minio)" 2>/dev/null)
+gold_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q gold)" 2>/dev/null)
+if [ "${a_gold_n:-0}" -gt 0 ] && [ "${minio_limit:-0}" -gt 0 ] && [ "${gold_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ] \
+   && python3 -c 'import sys; a = [float(x) for x in sys.argv[1:]]; sys.exit(0 if max(a[:3]) < 90 and a[3] <= 6144 else 1)' \
+        "$a_sp_pct" "$a_mi_pct" "$a_go_pct" "$a_sim"; then
+    pass T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% | minio ${a_mi}MiB=${a_mi_pct}% | gold ${a_go}MiB=${a_go_pct}% (< 90% each) | stack simultaneous max ${a_sim}MiB, with a gold run active ${a_sim_gold}MiB (<= 6144) over $a_gold_n gold-active of $a_n samples | OOMKilled=0"
+else
+    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% minio ${a_mi}MiB=${a_mi_pct}% (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}% (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0) | OOMKilled containers=$ooms"
+fi
+
+# T5-AC22 – no secret and no customer PII in the logs of spark, gold, minio, minio-init. The secrets are read into shell
+# variables (printenv in the containers; not a JVM) and never printed. git grep: a secret found in the repo means the
+# .env.example placeholder is still in use (or the secret was committed) – both are a FAIL.
+# shellcheck disable=SC2034  # read indirectly via ${!v} below
+s_root=$($COMPOSE exec -T minio printenv MINIO_ROOT_PASSWORD 2>/dev/null | tr -d '\r')
+# shellcheck disable=SC2034
+s_spark=$($COMPOSE exec -T spark printenv AWS_SECRET_ACCESS_KEY 2>/dev/null | tr -d '\r')
+$COMPOSE logs --no-log-prefix spark gold minio minio-init >"$TMP/t5-logs.txt" 2>/dev/null
+ac22_ok=1; ac22_msg=""
+for v in s_root s_spark; do
+    val=${!v}
+    if [ -z "$val" ]; then ac22_ok=0; ac22_msg="$ac22_msg $v=<could not read>"; continue; fi
+    in_logs=$(grep -cF -- "$val" "$TMP/t5-logs.txt")
+    in_git=$(git -C "$(dirname "$0")/.." grep -lF -- "$val" 2>/dev/null | wc -l)
+    [ "$in_logs" = 0 ] && [ "$in_git" = 0 ] || ac22_ok=0
+    ac22_msg="$ac22_msg ${v#s_}_secret: logs=$in_logs git_files=$in_git;"
+done
+emails=$(grep -c '@example.com' "$TMP/t5-logs.txt")
+[ "$emails" = 0 ] || ac22_ok=0
+names=""
+while read -r n; do
+    [ -n "$n" ] || continue
+    c=$(grep -cwF -- "$n" "$TMP/t5-logs.txt"); names="$names $n=$c"
+    [ "$c" = 0 ] || ac22_ok=0
+done <<<"$(echo "SELECT DISTINCT last_name FROM customers ORDER BY 1 LIMIT 5" | PSQL 2>/dev/null)"
+[ "$(printf '%s' "$names" | wc -w)" = 5 ] || ac22_ok=0
+if [ "$ac22_ok" = 1 ]; then
+    pass T5-AC22 "$ac22_msg @example.com=0 | surnames:$names (spark gold minio minio-init logs)"
+else
+    fail T5-AC22 "$ac22_msg @example.com=$emails | surnames:${names:- <none read>}"
 fi
 
 echo

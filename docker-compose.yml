@@ -2,12 +2,14 @@
 # Task 1: postgres (CDC-ready source DB) + simulator (Python business process).
 # Task 2: kafka (KRaft) + schema-registry + connect (Debezium + Confluent AVRO) + connect-init (registration).
 # Task 3: consumer (Python AVRO consumer that prints the decoded CDC events; no new Kafka/SR settings).
-# Task 4: spark (Structured Streaming job: CDC topics -> decoded, typed change rows + order-flow aggregate, Parquet).
-# Later tasks add minio and its init job on the same network.
+# Task 4: spark (Structured Streaming job: CDC topics -> decoded, typed change rows + order-flow aggregate).
+# Task 5: minio (S3 object store, built from pinned source) + minio-init (bucket, policy, Spark key); spark writes
+#         Delta bronze/silver + gold/agg_order_flow_1m to s3a://lake; gold (periodic batch job, star schema).
 # Decisions: docs/adr/0001-task-1-source-db-and-simulator.md (section 2 = postgres, 3.7 = simulator),
 #            docs/adr/0002-task-2-cdc-debezium-kafka-avro.md (sections 1-8 = the Task 2 services),
 #            docs/adr/0003-task-3-kafka-schema-registry-consumer.md (section 5 = consumer, section 7 = SR headroom),
-#            docs/adr/0004-task-4-spark-structured-streaming.md (sections 6-9 = spark).
+#            docs/adr/0004-task-4-spark-structured-streaming.md (sections 6-9 = spark),
+#            docs/adr/0005-task-5-minio-delta-lake.md (sections 1-2 = minio/minio-init, 3 + 6-9 = spark/gold).
 # No `version:` key on purpose: it is obsolete in Compose v2 and only produces a warning.
 
 name: mini-data-platform
@@ -17,6 +19,13 @@ x-service-defaults: &service-defaults
   restart: unless-stopped
   networks:
     - platform
+
+# json-file rotation (max ~30 MB per container) for the chatty / long-running services (spec Task 3 F15, Task 5 F1).
+x-json-logs: &json-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
   postgres:
@@ -304,13 +313,77 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  minio:
+    <<: *service-defaults
+    # Task 5 (ADR 0005 section 1): MinIO server built from pinned upstream source in infra/minio (official images can
+    # no longer be pulled). Local tag = the server release, never `:latest`. minio-init uses the same image + build.
+    build:
+      context: ./infra/minio
+    image: mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z
+    # Command = image CMD: `minio server /data --console-address :9001`.
+    environment:
+      # Console login (human) + minio-init. Spark never gets these, it uses the scoped key below (Q7 = a).
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      # Go soft memory limit below mem_limit: the GC works harder before the cgroup limit is reached.
+      GOMEMLIMIT: 640MiB
+    volumes:
+      # Objects (every Delta table and every Spark checkpoint). Named volume: no SELinux label needed. Removed only by
+      # `down -v`; the image chowns /data to uid 1000 so the new volume is writable by the non-root server.
+      - minio_data:/data
+    ports:
+      # Loopback only (same accepted-risk model as the other services: no TLS, single-user machine).
+      - "127.0.0.1:${MINIO_API_HOST_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"
+    mem_limit: 768m
+    healthcheck:
+      # busybox wget of the runtime image; /minio/health/live answers 200 once the S3 API serves.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    stop_grace_period: 30s
+    logging: *json-logs
+
+  minio-init:
+    <<: *service-defaults
+    # One-shot (ADR 0005 section 2, connect-init pattern): bucket ${S3_BUCKET:-lake}, policy lake-rw, Spark user; exits
+    # 0, idempotent (a second `up` on an existing volume exits 0 again). Also the MC helper of the Makefile:
+    # `docker compose run --rm --no-deps -T --entrypoint mc-local minio-init <mc args>`.
+    build:
+      context: ./infra/minio
+    image: mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z
+    entrypoint: ["sh", "/usr/local/bin/minio-init.sh"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_URL: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      S3_BUCKET: ${S3_BUCKET:-lake}
+      SPARK_S3_ACCESS_KEY: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env}
+      SPARK_S3_SECRET_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env}
+    # mc stores the alias (with the root secret) under /tmp: a tmpfs keeps it out of the container's writable layer,
+    # which outlives the exited one-shot. uid 1000 = the image's minio user.
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0700,size=16m
+    mem_limit: 256m
+    # Overrides the anchor: a finished one-shot (exit 0) must stay exited; a transient failure is retried 3 times.
+    restart: "on-failure:3"
+    logging: *json-logs
+
   spark:
     <<: *service-defaults
     # Task 4 (ADR 0004 sections 2, 6-9): one Structured Streaming driver in local[2] mode (= the course diagram's
-    # "Spark single node"). Image = official spark:3.5.9 + 5 checksummed jars baked in (spark/Dockerfile).
-    # One-shot runs (unit tests, spark-sql, AC13) use `docker compose run --rm --no-deps spark` (see Makefile).
+    # "Spark single node"). Task 5 (ADR 0005 sections 3-5): writes Delta to s3a://lake (bronze, silver MERGE,
+    # gold/agg_order_flow_1m), checkpoints in s3a://lake/_checkpoints. Image = official spark:3.5.9 + 9 checksummed jars
+    # (spark/Dockerfile). The `gold` service runs the SAME image (one build, same tag).
+    # One-shot runs (unit tests, spark-sql, AC13/AC24) use `docker compose run --rm --no-deps spark` (see Makefile).
     build:
       context: ./spark
+    image: mini-data-platform-spark:task5
     depends_on:
       kafka:
         condition: service_healthy
@@ -318,12 +391,22 @@ services:
       # connector's first record (AC15), and subscribePattern tolerates topics that do not exist yet.
       schema-registry:
         condition: service_healthy
+      # The bucket and the Spark key exist before the JVM starts, so the job needs no wait loop for MinIO (R10).
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       SCHEMA_REGISTRY_URL: http://schema-registry:8081
-      # Both required by the job (no path defaults in code, AC16); both on the spark_data volume below.
-      LAKE_ROOT: /data/lake
-      CHECKPOINT_ROOT: /data/checkpoints
+      # Both required by the job (no path defaults in code). One checkpoint dir per query under _checkpoints (the
+      # leading `_` keeps it out of table listings); never inside a table directory (ADR 0005 section 4).
+      LAKE_ROOT: s3a://${S3_BUCKET:-lake}
+      CHECKPOINT_ROOT: s3a://${S3_BUCKET:-lake}/_checkpoints
+      # Scoped key (Q7 = a). s3a reads it from the process env (EnvironmentVariableCredentialsProvider in
+      # spark-defaults.conf), so it never enters a Spark/Hadoop conf object, the Spark UI or the start-up log line.
+      AWS_ACCESS_KEY_ID: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env}
+      AWS_SECRET_ACCESS_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env}
       # Fixed for the service: availableNow ends the job with exit 0, and the restart policy would turn that into an
       # endless re-run loop. One-shot runs override it with `compose run -e SPARK_TRIGGER=availableNow`.
       SPARK_TRIGGER: processingTime
@@ -339,13 +422,11 @@ services:
       SPARK_TRIGGER_INTERVAL_SEC: ${SPARK_TRIGGER_INTERVAL_SEC:-}
       SPARK_CONSOLE_ROWS: ${SPARK_CONSOLE_ROWS:-}
       SPARK_LOG_LEVEL: ${SPARK_LOG_LEVEL:-}
-    volumes:
-      # Output (/data/lake) + checkpoints (/data/checkpoints) together on one named volume, so they can only be
-      # kept or wiped together. Named volume, no bind mount: no SELinux label needed.
-      - spark_data:/data
+    # No volume since Task 5 (Q3 = a): output and checkpoints live in MinIO; /tmp is scratch (s3a upload buffers).
     ports:
       # Spark UI ("Structured Streaming" tab), loopback only. Never 8081 (= Schema Registry).
       - "127.0.0.1:${SPARK_UI_HOST_PORT:-4040}:4040"
+    # ADR 0005 section 7: unchanged 2g (pre-approved escalation to 2560m only with a measured T5-AC21 peak >= 90 %).
     mem_limit: 2g
     healthcheck:
       # Fails only if a query (or the start-up wait loop) stops touching its heartbeat file for 60 s, i.e. a hung
@@ -354,17 +435,54 @@ services:
       interval: 15s
       timeout: 5s
       retries: 4
-      # JVM start + Schema Registry lookups + first batches of 5 queries.
+      # JVM start + Schema Registry lookups + Delta table creation + first batches of 5 queries.
       start_period: 120s
     # The driver drains running micro-batches (up to 30 s per query, stopTimeout 30 s) before it stops: a graceful
     # stop then writes no duplicates (AC11). 60 s leaves room before SIGKILL.
     stop_grace_period: 60s
     # Progress lines every 10 s per query + console order flow: rotate like the consumer (max ~30 MB).
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    logging: *json-logs
+
+  gold:
+    <<: *service-defaults
+    # Task 5 (ADR 0005 section 6, Q2 = b): periodic gold batch job. A stdlib-only Python scheduler (no JVM between runs)
+    # starts a fresh `python3 -m app.gold` child every GOLD_INTERVAL_SEC; the child reads silver + bronze/orders by
+    # pinned snapshot and overwrites the 5 gold star-schema tables. One loop, one child: runs never overlap.
+    # Same image AND build as spark (one image ID; check with `docker compose images spark gold`).
+    # One run now: `make gold` (stops this service around a one-shot run, so there is never a second gold writer).
+    build:
+      context: ./spark
+    image: mini-data-platform-spark:task5
+    command: ["python3", "-m", "app.gold_service"]
+    # Not on `spark`: a missing silver table is a logged `skipped` run, not a failure (F6a 5).
+    depends_on:
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      LAKE_ROOT: s3a://${S3_BUCKET:-lake}
+      AWS_ACCESS_KEY_ID: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env}
+      AWS_SECRET_ACCESS_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env}
+      # Empty = code default (300 s / 240 s). Also read by the healthcheck (stale after 2 intervals + 60 s).
+      GOLD_INTERVAL_SEC: ${GOLD_INTERVAL_SEC:-}
+      GOLD_RUN_TIMEOUT_SEC: ${GOLD_RUN_TIMEOUT_SEC:-}
+      # Heap of each run's JVM (probe: 1.08 GiB container peak with 512m). Pre-approved escalation: 640m on a heap OOM.
+      SPARK_DRIVER_MEMORY: 512m
+      SPARK_LOG_LEVEL: ${SPARK_LOG_LEVEL:-}
+    # No ports: the gold JVM runs with the Spark UI disabled.
+    # ~1.1 GiB during a run, ~30 MiB between runs (ADR 0005 section 7).
+    mem_limit: 1536m
+    healthcheck:
+      # Unhealthy only when no run finished ok/skipped for > 2 intervals + 60 s; one failed run does not flip it.
+      test: ["CMD", "python3", "/opt/spark-app/app/gold_healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    # The scheduler forwards SIGTERM to a running child, waits up to 20 s, then SIGKILLs it; 40 s covers both.
+    stop_grace_period: 40s
+    logging: *json-logs
 
 networks:
   # No fixed `name:`: compose prefixes it with the project name, so a second stack
@@ -375,5 +493,6 @@ volumes:
   pg_data:
   # Kafka log dirs = CDC topics + Connect configs/offsets/status + _schemas. Removed only by `down -v`.
   kafka_data:
-  # Spark outputs + checkpoints (Task 4). Removed only by `down -v` or emptied by `make spark-reset`.
-  spark_data:
+  # MinIO objects (Task 5): every Delta table (bronze/silver/gold) and every Spark checkpoint. Removed only by `down -v`;
+  # the lake tables + checkpoints alone are emptied by `make spark-reset`. (Task 4's spark_data volume is gone.)
+  minio_data:

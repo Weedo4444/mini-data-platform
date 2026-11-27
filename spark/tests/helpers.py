@@ -36,8 +36,32 @@ def spark() -> SparkSession:
     # one per action. Re-applied on every call because the runner resets the filters after the modules are imported.
     warnings.filterwarnings("ignore", category=ResourceWarning, message="unclosed <socket")
     if _SPARK is None:
-        _SPARK = build_session("local[1]", "spark-tests", {"spark.ui.enabled": "false"})
+        _SPARK = build_session("local[1]", "spark-tests", DELTA_TEST_CONF)
     return _SPARK
+
+
+# The image's spark-defaults.conf sets the Delta extension + catalog (ADR 0005 section 3); repeating them here keeps
+# the tests runnable on a conf without them. snapshotPartitions=1: Delta's default of 50 tasks per log replay makes
+# every tiny test table slow on local[1]; it changes no result.
+DELTA_TEST_CONF = {
+    "spark.ui.enabled": "false",
+    "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension",
+    "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+    "spark.databricks.delta.snapshotPartitions": "1",
+}
+
+
+def delta_rows(path: str, order_by: str | None = None) -> list:
+    df = spark().read.format("delta").load(path)
+    return (df.orderBy(order_by) if order_by else df).collect()
+
+
+def delta_history(path: str) -> list:
+    """(version, operation) oldest first."""
+    from delta.tables import DeltaTable
+
+    return [(r["version"], r["operation"]) for r in
+            DeltaTable.forPath(spark(), path).history().orderBy("version").collect()]
 
 
 # ---- writer schemas ----------------------------------------------------------------------------------------------

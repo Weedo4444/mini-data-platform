@@ -377,3 +377,36 @@ Format:
 - Handover to: orchestrator → Head of Data (approve Design). Then build in parallel: data-engineer (`spark/app`,
   `spark/tests`) and devops-engineer (`infra/minio`, Spark image/conf, compose, Makefile, README). Non-blocking notes
   N-A1..N-A3 go to the analyst.
+
+## 2026-11-27 data-engineer – task 5 (build: spark/app, spark/tests)
+- What I did (ADR 0005 §5, §6, §10; spec L3–L11):
+  - `writer.py` now writes Delta: bronze, quarantine, silver and gold paths. Table creation is guarded by
+    `isDeltaTable` and creates nullable schemas without NOT NULL constraints. Bronze and quarantine get `appendOnly` and
+    `mergeSchema`. Every append is idempotent with `txnAppId=<query.id>:<output>` and `txnVersion=<batchId>`. A
+    duplicate batch that Delta skips is detected by comparing table versions and logged as a WARNING.
+  - New `silver.py` holds the L5 MERGE: dedup by `kafka_offset`, guard G1 ∨ G2, delete on `d`, and `UPDATE *` /
+    `INSERT *` so autoMerge works. The txn confs and autoMerge are set on the batch's cloned session, and the txn keys
+    are unset in `finally`. It logs the L11 silver line with Delta metrics.
+  - `job.py`: query ids are passed to the handlers through a holder plus an event. Write order is quarantine (created
+    lazily) → bronze → silver. `create_tables()` runs before any query starts, and the order flow reads `bronze/orders`
+    as a Delta stream.
+  - `config.py`: `delta` is the only format. With an s3a root, the AWS_* variables must be present, but their values
+    are never read. Added `redact()` and `load_gold_config` (interval ≥ 30, timeout < interval). The module stays
+    stdlib-only.
+  - New `gold.py` (pure builders plus one run), `gold_service.py` (a stdlib scheduler that starts a fresh child per run
+    in its own process group, with timeout and stop handling) and `gold_healthcheck.py`.
+- Tests: 78/78 pass (29 Task 4 tests + 49 new: L5 MERGE cases, txn replay, nullable/guarded creation, appendOnly,
+  gold builders, masking, dim_date, KPIs, determinism, scheduler and healthcheck). I ran them in the existing Task 4
+  image with the Delta jars (SHA-256 = ADR) mounted and `--network none`. I also ran an e2e of
+  `python3 -m app.gold` / `app.gold_service` / the healthcheck on a local lake: skipped → ok v0 → ok v1, config rc 2,
+  SIGTERM rc 0.
+- Problems / mistakes and how they were fixed:
+  - (1) Plain `docker run --network none` could not start the JVM (UnknownHostException), so I added `--hostname
+    localhost`.
+  - (2) The first e2e gold run failed with AnalysisException because the old image has no Delta extension in
+    spark-defaults. Mounting the ADR §3 lines fixed it. This confirms the code depends on devops' conf.
+  - (3) The run-start line and the final line logged two different `started=` values, so one timestamp is now passed
+    through.
+  - Not run: anything on s3a/MinIO or Kafka (the integrated stack is devops' in-flight work).
+- Handover to: orchestrator → devops-engineer (integrated run, AC15/AC17/AC21/AC24) → code-reviewer.
+- data-architect build ruling (2026-11-27): APPROVED `spark.databricks.delta.snapshotPartitions 2` in `spark-defaults.conf` (devops owns the file). The key exists in Delta 3.2.1. Measured gold run 15–16 s vs 24–34 s, identical results. Recorded as a Build addendum in ADR 0005 §3.

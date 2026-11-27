@@ -254,6 +254,12 @@ spark.hadoop.fs.s3a.connection.maximum            32
 spark.hadoop.fs.s3a.max.total.tasks               16
 ```
 
+**Build addendum 2026-11-27:** also add `spark.databricks.delta.snapshotPartitions 2`. This is a Delta SQL conf that
+sets how many partitions are used to build a snapshot (log replay); the key was verified in `DeltaSQLConfBase` 3.2.1.
+The default of 50 is sized for a cluster. On `local[2]` the data-engineer measured a gold run at 15–16 s instead of
+24–34 s, with identical results. It is not a correctness setting and does not touch checkpoints, so changing it needs
+no reset.
+
 Notes:
 - The endpoint is the in-network service name, fixed like `kafka:29092`. A second stack (`-p test`) resolves its own
   `minio`.
