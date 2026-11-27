@@ -43,3 +43,22 @@ None.
 I read every changed file and compared them with S3–S10, ADR §3–§9 and §14. I ran `make spark-test`, `docker compose config -q`, `config --images`, `ps`, `docker inspect` and `docker stats`, read the live log (3 787 lines), ran read-only `spark-sql` checks on the output, ran an AC16 throwaway run, ran a regex/cast probe (N5), and diffed the running image's `/opt/spark-app` against HEAD. I did not run `make test`, `test-ac13`, `spark-reset`, `stop` or `down`.
 
 **Release note:** the running image was built before commit 046e33d. The only difference is the comment in `transform.py:196-199`, so `make spark-test` above ran the current logic. The release clean start (`down -v && up -d --build`) rebuilds the image. Run AC11/AC12/AC15/AC20/AC21 there, and after AC20 run `make test` (see N2).
+
+## Re-review round 2 (diff `95b9530..dcb9922`, own review file excluded), 2026-11-27
+
+### Verdict: **APPROVE** (0 blocking, 0 new nits)
+
+| Round 1 item | Status | Evidence |
+|---|---|---|
+| N1 drain budget vs grace period | **FIXED** | `main.py`: there is now one `DRAIN_BUDGET_SEC=30` deadline, set once before the loop and shared by all queries. The order-flow queries still stop first. On the first signal only, a daemon `threading.Timer(50 s)` is armed; when it fires it logs one ERROR, flushes and calls `os._exit(1)`. **Duplicate write:** on a normal stop each query is stopped between triggers, exactly as in round 1. A query is stopped mid-batch only after the shared 30 s are used up, which before meant a SIGKILL anyway; the duplicates are then byte-identical (ADR §5). So the change is strictly better. **False exit 1:** the timer is a daemon and fires only if `main()` plus the interpreter shutdown take more than 50 s. Live log of the last SIGTERM: `stop requested (SIGTERM), draining 5 queries` → `stopped cleanly` 9 ms later. After that restart, 0 ERROR lines and **0 duplicates** on all three tables (orders 14 639 rows = 14 639 distinct offsets 0..14638; customers 1 111; products 1 130) and on the aggregate (282 = 282 windows). New `tests/test_main.py`: timer armed once with 50 s < 60 s, shared budget (4 always-active queries end in < 1 s with the flow queries first), exit 2 on a config error, exit 0 on a stop during the SR wait. The timer is mocked, so no real `os._exit` runs in a test |
+| N2 T4-AC3 whole-log grep | FIXED | `t4_log` uses `logs --since <State.StartedAt>` for both the progress counts and the ERROR count. Live: 0 ERROR since the last start |
+| N3 T4-AC6 vs PG | FIXED | PG `city IS NULL` is read as p1, then 2 s later the end offsets are taken, then p2. The Spark current-state replay runs up to `offset < end` and must lie in [p2, p1]. That is sound: `simulator/simulation.py:159-164` only ever sets a non-null seed city, so the PG count can only go down. A capture latency > 2 s could only cause a false FAIL, never a false PASS. A missing PG value or replay result → `-ge x` errors → FAIL |
+| N4 AC13 cleanup not asserted | FIXED | `exit 1` inside the EXIT trap when a topic, subject or `/data/t4test` is left over (an empty or failed check also counts as a leftover, so it fails safe) |
+| N5 `$` in Java regex | FIXED | both regexes end in `\z`; it is a Python raw string passed to `Column.rlike`, so no SQL escaping is involved. The S7 test adds `"19.90\n"` and `"…Z\n"` → `cast_failed` (passes) |
+| N6 dead code / untyped events | FIXED | `clear_starting` removed; callbacks typed with the PySpark 3.5 event classes (the import resolves, tests import it) |
+| N7 AC10 knob | FIXED | `SMOKE_T4_AC10_MIN_EVENTS` (default = `SMOKE_AC11_MIN_EVENTS`), documented in the script header and in `spark/README.md` |
+| N8 ADR §8/§9 1g | FIXED | both now say `768m` (A3) |
+
+Checks: the built image `mini-data-platform-spark` (e7eb3048…) is identical to `dcb9922` (`app/`, `tests/` diffed) and is the image the running service uses. `make spark-test` ran **29 tests OK**. Read-only `spark-sql` duplicate and gap checks are listed above. I did not run `make test`, `test-ac13`, `stop`, `spark-reset` or `down`. The author's AC11 (2.3 s, exit 0) and `make test` ALL PASS were not re-run by me.
+
+**Release note:** run AC11 once more in the release and record `docker inspect -f '{{.State.ExitCode}}'` = 0 and the absence of `forcing exit`. This is the only live proof that the 50 s timer never fires on a normal stop.

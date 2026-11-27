@@ -309,3 +309,9 @@ Format:
 - Verified: `make spark-test` 29/29 OK. `make test` SMOKE TEST: ALL PASS (T4-AC17 62.2 % after devops' MALLOC_ARENA_MAX=2 + 768m). `make test-ac13` PASS A=6 B=12, cleanup complete. AC11: stop 2.3 s, exit 0, `stopped cleanly`, batch ids continue (1048).
 - Problems / fixes: while removing a helper I had just added, a scripted text replacement moved `StopFlag.is_set()` inside `_force_exit`. The redeployed job crash-looped (AttributeError, exit 1, restarts) for about 3 min until I fixed it. No unit test covered `main()` yet; `tests/test_main.py` now does. Lesson: run `make spark-test` before `up -d --build`. `.env` not read, nothing committed.
 - Handover to: orchestrator → devops-engineer (release, clean-start test AC15).
+
+## 2026-11-27 code-reviewer – task 4 (re-review round 2)
+- What I did: Re-reviewed `95b9530..dcb9922` (N1–N8 fixes). Verdict **APPROVE**, 0 blocking, 0 new nits; added "Re-review round 2" to `docs/handovers/task-4-review.md`.
+- Evidence: image = HEAD (app/tests diffed); `make spark-test` 29 OK; last SIGTERM in the live log drained 5 queries in 9 ms and logged "stopped cleanly"; after the restart 0 ERROR lines, 0 duplicates and 0 gaps in changes/* and 0 duplicate windows in agg; N3 bracket checked against the simulator (city only set to non-null values, so the PG count can only go down).
+- Problems / fixes: none. Release should record the AC11 exit code 0 and check that no `forcing exit` line appears (live proof for the watchdog).
+- Handover to: orchestrator → Head of Data (merge approval), then devops-engineer (release clean start).
