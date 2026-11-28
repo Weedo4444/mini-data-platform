@@ -95,7 +95,10 @@ The Task 2 checks print as `AC2` … `AC11`, `AC22`, `LIVE`; the Task 3 checks a
 `T3-AC20`), the Task 4 checks `T4-`, the Task 5 checks `T5-`, because every spec numbers its criteria from AC1.
 The `T5-` section **stops the simulator for a quiet window** (`SMOKE_QUIET_SEC`, default 60 s; it is always started
 again, also on Ctrl-C) so that bronze, silver and gold can be compared with Kafka and Postgres exactly, and runs one gold
-batch like `make gold`. A full `make test` takes ~12–15 min on a stack that has streamed for ≥ 5 min.
+batch like `make gold`. For T5-AC21 the memory sampler must cover ≥ 3 gold runs (`SMOKE_GOLD_RUNS`): if fewer were
+sampled, the test restarts the idle `gold` service (it runs once at start) until 3 are covered (~30–60 s each). The lake
+bucket follows `S3_BUCKET` (environment, then `.env`, default `lake`), as in the Makefile targets.
+A full `make test` takes ~12–15 min on a stack that has streamed for ≥ 5 min.
 
 **Simulator settings** (in `.env` or per command; see `docs/specs/task-1.md` for all values):
 ```bash
@@ -421,9 +424,9 @@ Neither appears in a Spark conf, the Spark UI or a log line.
 - **Force a gold run now:** `make gold` – stops the `gold` service, runs one batch as a one-shot container, always
   starts the service again; exit code 0 = ok or skipped (see the WARNING line), 1 = failed. Never run the gold job next
   to the running service (two writers on one Delta table can silently lose a commit, ADR 0005 section 4). If the
-  service was in the middle of a run, the stop interrupts it: its log shows `gold run status=failed … error=Py4JError`
-  plus a Java stack trace. This is harmless, because every table stays at its last committed version (some tables may
-  already be one run newer than others) and the one-shot run rewrites all five.
+  service was in the middle of a run, the stop interrupts it and its log shows `gold run status=failed …`. This is
+  harmless, because every table stays at its last committed version (some tables may already be one run newer than
+  others) and the one-shot run rewrites all five.
 - **Change the gold interval:** `GOLD_INTERVAL_SEC=600` (and optionally `GOLD_RUN_TIMEOUT_SEC` < interval) in `.env`,
   then `docker compose up -d gold`.
 - **Restart MinIO:** `docker compose restart minio` – the data stays on `minio_data`; the streaming job retries or
@@ -466,6 +469,7 @@ version.
 | `silver/customers` | silver | current customer in Postgres | `customer_id` | – | streaming job, `MERGE` per batch | current state (SCD1, deletes applied), `country` upper-cased; contains PII (internal) |
 | `silver/products` | silver | current product | `product_id` | – | streaming job, `MERGE` | current state |
 | `silver/orders` | silver | current order (purged orders removed) | `order_id` | – | streaming job, `MERGE` | current state + `order_date`, `is_final_status` |
+| | | | | | | *Known, accepted transient (spec L5):* a Connect re-send that replays `u(L1)` of an order **after** its purge `d(L2)` was applied in an earlier batch re-inserts the order; the re-sent `d(L2)` that always follows deletes it again one micro-batch later (stale for ≤ one trigger) |
 | `gold/dim_customer` | gold | customer + 1 unknown member (`-1`) | `customer_key` | – | gold batch job, overwrite per run | masked: `customer_name` = initials (not unique), no email; `city`, `country`, `is_active`, `signup_date` |
 | `gold/dim_product` | gold | product + 1 unknown member (`-1`) | `product_key` | – | gold batch job | `sku`, `product_name`, `category`, `list_price`, `weight_kg`, `is_available` |
 | `gold/dim_date` | gold | calendar day (UTC), 2024-01-01 … 2027-12-31 | `date_key` (int `yyyyMMdd`) | – | gold batch job | `calendar_date`, year/quarter/month/day, ISO `day_of_week`, `is_weekend` |

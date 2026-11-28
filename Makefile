@@ -128,6 +128,8 @@ spark-sql: ## one-shot, read-only Spark SQL on the lake: make spark-sql Q='SELEC
 # The services are started again even if the delete failed, so the stack is never left stopped.
 LAKE_PREFIXES = $(foreach p,bronze silver gold _checkpoints,local/$(BUCKET)/$(p)/)
 spark-reset: ## stop spark + gold, delete ALL lake tables + checkpoints in MinIO, start both again (loses bronze > 7 days)
+	@$(MC) stat "local/$(BUCKET)" >/dev/null 2>&1 || { echo "spark-reset: bucket '$(BUCKET)' not found in MinIO \
+	(BUCKET/S3_BUCKET wrong, or minio not running); nothing stopped or deleted" >&2; exit 1; }
 	$(COMPOSE) stop spark gold
 	@rc=0; \
 	$(MC) rm --recursive --force $(LAKE_PREFIXES) >/dev/null || rc=$$?; \
@@ -147,8 +149,13 @@ test-ac13: ## Task 4 AC13 / Task 5 AC24: schema evolution + bad message + tombst
 # alias `local` from the root login in the container env, so there is no mc and no password on the host.
 # --no-deps: minio must be running. -T: output can be piped.
 MC = $(COMPOSE) run --rm --no-deps -T --entrypoint mc-local minio-init
-# Bucket of the lake; must equal S3_BUCKET in .env (default lake).
-BUCKET ?= lake
+# Bucket of the lake, resolved like compose's ${S3_BUCKET:-lake}: BUCKET=... on the command line, else S3_BUCKET from
+# the environment, else the S3_BUCKET line of .env, else lake. Only that one line of .env is read (the file holds
+# secrets; `include .env` would also turn every value into a make variable). Quotes, CR and an unquoted ` # comment`
+# are stripped as compose does. With COMPOSE="... --env-file other.env" pass BUCKET explicitly.
+ENV_S3_BUCKET := $(shell [ -f .env ] && sed -n 's/^[[:space:]]*S3_BUCKET[[:space:]]*=[[:space:]]*//p' .env | tail -n 1 \
+                   | sed -e 's/[[:space:]]\#.*$$//' -e 's/[[:space:]]*$$//' | tr -d "\r\"'")
+BUCKET ?= $(or $(S3_BUCKET),$(ENV_S3_BUCKET),lake)
 P ?=
 
 lake-ls: ## list the lake: bucket tree (2 levels), or one prefix: make lake-ls P=silver/orders/_delta_log
@@ -177,4 +184,4 @@ lake-optimize: ## stop spark + gold, OPTIMIZE bronze/silver + VACUUM all lake ta
 	exit $$rc
 
 test: ## smoke test of the running stack (PASS/FAIL per check, exit 0 only if all pass)
-	COMPOSE="$(COMPOSE)" bash infra/smoke_test.sh
+	COMPOSE="$(COMPOSE)" BUCKET="$(BUCKET)" bash infra/smoke_test.sh

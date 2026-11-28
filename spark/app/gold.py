@@ -226,9 +226,14 @@ def build_agg_daily_sales(fact: DataFrame) -> DataFrame:
 def build_gold(customers: DataFrame, products: DataFrame, silver_orders: DataFrame,
                bronze_orders: DataFrame) -> dict[str, DataFrame]:
     """All five gold frames from the pinned inputs (L9 3). Pure: same input -> row-for-row identical output."""
+    return build_star(customers, products, fact_input(silver_orders, purged_orders(bronze_orders, silver_orders)))
+
+
+def build_star(customers: DataFrame, products: DataFrame, orders: DataFrame) -> dict[str, DataFrame]:
+    """The five gold frames from silver customers/products and the fact input S ∪ P. Split from `build_gold` so the
+    run can persist the fact input before anything is derived from it."""
     dim_customer = build_dim_customer(customers)
     dim_product = build_dim_product(products)
-    orders = fact_input(silver_orders, purged_orders(bronze_orders, silver_orders))
     fact = build_fact_orders(orders, dim_customer, dim_product)
     return {
         "dim_date": build_dim_date(orders),
@@ -298,26 +303,34 @@ def run_once(spark: SparkSession, lake_root: str, started: str | None = None) ->
         return RunResult("skipped", {}, {}, exc.table)
     log.info("gold run start started=%s sources=%s", started,
              ",".join(f"{name}@{v}" for name, v in pinned.items()))
-    inputs = [read_pinned(spark, lake_root, name, pinned[name]) for name in SOURCES]
-    frames = build_gold(*inputs)
-    # dim_date, fact_orders and agg_daily_sales all derive from the fact input: cache it once per run so the s3a
-    # sources are scanned once, then release it (the JVM ends with the run anyway).
-    cached = [frames["fact_orders"].persist()]
+    customers, products, silver_orders, bronze_orders = (
+        read_pinned(spark, lake_root, name, pinned[name]) for name in SOURCES)
+    # dim_date (written first), fact_orders and agg_daily_sales all derive from the fact input S ∪ P. Persisting it
+    # (before any frame is derived from it) makes silver/orders and bronze/orders be scanned once per run instead
+    # of once per output; the first write fills the cache. Only the two small silver dims are read twice (dim write
+    # + fact join), which is cheaper than holding them in memory too. Released at the end of the run.
+    orders = fact_input(silver_orders, purged_orders(bronze_orders, silver_orders)).persist()
     rows: dict[str, int] = {}
     versions: dict[str, int] = {}
     try:
+        frames = build_star(customers, products, orders)
         for table in WRITE_ORDER:
             versions[table], rows[table] = write_table(frames[table], f"{lake_root}/gold/{table}", SORT_KEY[table])
     finally:
-        for frame in cached:
-            frame.unpersist()
+        orders.unpersist()
     return RunResult("ok", rows, versions)
 
 
 # ---- process -----------------------------------------------------------------------------------------------------
 
-class Terminated(Exception):
-    """SIGTERM from the scheduler (timeout or service stop): end the run with a `failed` line, stop the JVM."""
+class Terminated(BaseException):
+    """SIGTERM from the scheduler (timeout or service stop): end the run with one `failed` line.
+
+    A BaseException on purpose: the handler raises it wherever the main thread is, usually inside a Py4J call
+    blocked on the gateway socket. Py4J wraps any `Exception` there into Py4JNetworkError (ERROR + traceback, a
+    resend on ERROR_ON_SEND, finally a `Py4JError`), so an `Exception` subclass arrived as `error=Py4JError` or
+    was swallowed until the SIGKILL. Py4J only catches `Exception` (and re-raises KeyboardInterrupt), so a
+    BaseException passes through untouched and `main` logs `error=Terminated`."""
 
 
 def _on_sigterm(signum: int, _frame: FrameType | None) -> None:
@@ -357,6 +370,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
     started_iso, started = _now_iso(), time.monotonic()
     spark: SparkSession | None = None
+    interrupted = False
     try:
         spark = build_session(cfg.master, APP_NAME, {"spark.ui.enabled": "false"})
         result = run_once(spark, cfg.lake_root, started_iso)
@@ -372,13 +386,18 @@ def main() -> int:
         _report_status(result.status)
         return 0
     except BaseException as exc:  # noqa: BLE001 - incl. Terminated/KeyboardInterrupt: always one failed line
+        interrupted = isinstance(exc, (Terminated, KeyboardInterrupt))
         log.error("gold run status=failed started=%s error=%s duration_ms=%d", started_iso, error_class(exc),
                   int((time.monotonic() - started) * 1000))
         _report_status("failed")
         return 1
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        if spark is not None:
+        # After an interrupt the Py4J connection may be mid-command (the answer to the interrupted call is still
+        # pending on the socket), so spark.stop() could block on it or read the wrong reply. Skip it: the JVM exits
+        # on its own when this process ends (PySpark's stdin pipe closes), and the scheduler also SIGKILLs the
+        # child's process group after its grace period.
+        if spark is not None and not interrupted:
             try:
                 spark.stop()
             except Exception:  # noqa: BLE001,S110 - the JVM may already be gone

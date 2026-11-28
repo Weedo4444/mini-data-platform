@@ -10,6 +10,9 @@ is missing on a clean start) the next run follows min(60 s, interval) after it e
 after silver exists (AC17). One loop, one child at a time: runs can never overlap (F6a 2).
 
 Timeout: SIGTERM to the child, 15 s grace, then SIGKILL to its whole process group (the child's JVM included).
+Exactly one `gold run status=failed` line per timed-out run: the child's (`error=Terminated`, followed by the
+scheduler's `gold run timeout ...` line without a `status=` field), or, if the child could not log, the scheduler's
+(`error=Timeout`).
 Delta commits are atomic per table, so a killed run leaves every table at its last committed version (F6a 1).
 SIGTERM/SIGINT to the service: forward SIGTERM to a running child, wait up to 20 s, SIGKILL, exit 0
 (compose stop_grace_period 40 s).
@@ -140,6 +143,7 @@ class Scheduler:
         # Own session/process group, so a SIGKILL can take the child's JVM with it; stdout/stderr = container log.
         proc = subprocess.Popen(self.cmd, start_new_session=True)
         deadline = started + self.timeout
+        timed_out = False
         while True:
             try:
                 rc = proc.wait(POLL_SEC)
@@ -151,9 +155,20 @@ class Scheduler:
                 return "stopped"
             if self.clock() >= deadline:
                 _terminate(proc, TIMEOUT_GRACE_SEC)
-                log.error("gold run status=failed started=%s error=Timeout duration_ms=%d", started_iso,
-                          int((self.clock() - started) * 1000))
-                return "failed"
+                rc, timed_out = proc.returncode, True
+                break
+        if timed_out and rc != 0:
+            duration_ms = int((self.clock() - started) * 1000)
+            if self.health.read_status() == "failed":
+                # The child caught the SIGTERM and logged its own L11 line (`status=failed error=Terminated`): one
+                # `status=failed` line per run, so this one only says why, without a `status=` field.
+                log.error("gold run timeout started=%s timeout_sec=%d duration_ms=%d", started_iso, self.timeout,
+                          duration_ms)
+            else:
+                # The child died without its line (SIGKILL after the grace period): this is the run's failed line.
+                log.error("gold run status=failed started=%s error=Timeout duration_ms=%d", started_iso, duration_ms)
+            return "failed"
+        # A child that finished with exit 0 right at the deadline is a normal successful run.
         if rc == 0:
             self.health.touch(LAST_OK_FILE)
             return "skipped" if self.health.read_status() == "skipped" else "ok"

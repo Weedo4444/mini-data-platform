@@ -58,7 +58,28 @@ class SchedulerTest(unittest.TestCase):
             started = time.monotonic()
             self.assertEqual(sched.run_child(), "failed")
         self.assertLess(time.monotonic() - started, 10)
+        # The child could not log, so the scheduler's line is the run's one failed line.
+        self.assertEqual(len(logs.output), 1, logs.output)
         self.assertRegex(logs.output[0], r"gold run status=failed started=\S+Z error=Timeout duration_ms=\d+")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, hc.LAST_OK_FILE)))
+
+    def test_timeout_after_child_logged_its_failed_line(self) -> None:
+        # Like app.gold: on SIGTERM the child logs `status=failed`, reports `failed` and exits 1. The scheduler must
+        # not add a second `status=failed` line (nit 3) and must not touch last_ok (one failed run keeps the timer).
+        path = os.path.join(self.tmp.name, hc.STATUS_FILE)
+        code = ("import signal, sys, time\n"
+                "def on_term(*_):\n"
+                f"    open({path!r}, 'w').write('failed')\n"
+                "    sys.exit(1)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                "time.sleep(60)\n")
+        sched = self.scheduler(code, timeout=1)
+        with self.assertLogs("gold", "ERROR") as logs:
+            self.assertEqual(sched.run_child(), "failed")
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertRegex(logs.output[0], r"^ERROR:gold:gold run timeout started=\S+Z timeout_sec=1 duration_ms=\d+$")
+        self.assertNotIn("status=", logs.output[0])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, hc.LAST_OK_FILE)))
 
     def test_stop_forwards_sigterm_and_ends_the_loop(self) -> None:
         sched = self.scheduler("import time; time.sleep(60)")

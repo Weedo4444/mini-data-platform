@@ -3,9 +3,15 @@ skip on a missing source, idempotency)."""
 
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
+import time
 import unittest
+from unittest import mock
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -249,6 +255,31 @@ class RunOnceTest(unittest.TestCase):
                   .first()["timestamp"] for t in gold.WRITE_ORDER]
         self.assertEqual(stamps, sorted(stamps))
 
+    def test_fact_input_is_cached_for_every_write_and_released(self) -> None:
+        # Nit 4: dim_date is written first, so the fact input must already be persisted when it is built - otherwise
+        # silver/orders and bronze/orders are scanned again for every output.
+        self.seed()
+        captured: list = []
+        real_fact_input, real_write = gold.fact_input, gold.write_table
+        cached_at_write: dict[str, bool] = {}
+
+        def spy_fact_input(*args):  # type: ignore[no-untyped-def]
+            captured.append(real_fact_input(*args))
+            return captured[-1]
+
+        def spy_write(frame, path, sort_key):  # type: ignore[no-untyped-def]
+            table = path.rsplit("/", 1)[1]
+            plan = frame._jdf.queryExecution().withCachedData().toString()
+            cached_at_write[table] = captured[0].is_cached and "InMemoryRelation" in plan
+            return real_write(frame, path, sort_key)
+
+        with mock.patch.object(gold, "fact_input", spy_fact_input), mock.patch.object(gold, "write_table", spy_write):
+            gold.run_once(h.spark(), self.lake)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(cached_at_write, {"dim_date": True, "dim_customer": False, "dim_product": False,
+                                           "fact_orders": True, "agg_daily_sales": True})
+        self.assertFalse(captured[0].is_cached)  # released at the end of the run
+
     def test_reads_the_pinned_version(self) -> None:
         self.seed()
         df([order(5, "NEW")], ORDERS_DDL).write.format("delta").mode("append").save(f"{self.lake}/silver/orders")
@@ -258,6 +289,63 @@ class RunOnceTest(unittest.TestCase):
     def test_silver_contract_matches_fixture(self) -> None:
         for table, ddl in (("customers", CUSTOMERS_DDL), ("products", PRODUCTS_DDL), ("orders", ORDERS_DDL)):
             self.assertEqual(silver_columns(TYPE_MAP[table]), df([], ddl).columns, table)
+
+
+class TerminatedTest(unittest.TestCase):
+    """Nit 2: SIGTERM must end a run with one `status=failed error=Terminated` line, also inside a Py4J call."""
+
+    def test_is_not_an_exception(self) -> None:
+        # Py4J catches `Exception` around every gateway call; only a BaseException passes through it.
+        self.assertTrue(issubclass(gold.Terminated, BaseException))
+        self.assertFalse(issubclass(gold.Terminated, Exception))
+
+    def test_main_logs_one_failed_line_and_skips_spark_stop(self) -> None:
+        session = mock.Mock()
+        env = {"LAKE_ROOT": "/tmp/lake", "SPARK_MASTER": "local[1]"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(gold, "setup_logging"), \
+                mock.patch.object(gold, "build_session", return_value=session), \
+                mock.patch.object(gold, "run_once", side_effect=gold.Terminated("SIGTERM")), \
+                mock.patch.object(gold, "_report_status") as report, \
+                mock.patch.object(gold.signal, "signal"), self.assertLogs("gold", "INFO") as logs:
+            rc = gold.main()
+        self.assertEqual(rc, 1)
+        errors = [line for line in logs.output if line.startswith("ERROR")]
+        self.assertEqual(len(errors), 1, logs.output)
+        self.assertRegex(errors[0], r"^ERROR:gold:gold run status=failed started=\S+Z error=Terminated "
+                                    r"duration_ms=\d+$")
+        report.assert_called_once_with("failed")
+        session.stop.assert_not_called()  # the Py4J connection may be mid-command after an interrupt
+
+    def test_passes_through_a_blocked_py4j_call(self) -> None:
+        # A fresh interpreter + JVM: interrupting a gateway call leaves that process's Py4J connection unusable, so
+        # the shared test session must not be the one interrupted. The JVM sleeps 30 s; SIGTERM arrives after 1 s.
+        script = textwrap.dedent("""
+            import os, signal, sys, threading, time, logging
+            logging.basicConfig(level=logging.INFO, stream=sys.stdout)
+            from app import gold
+            from app.session import build_session
+            spark = build_session("local[1]", "terminated-test", {"spark.ui.enabled": "false"})
+            signal.signal(signal.SIGTERM, gold._on_sigterm)
+            threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM)).start()
+            t0 = time.monotonic()
+            try:
+                spark.sparkContext._jvm.java.lang.Thread.sleep(30000)
+                print("RESULT none")
+            except BaseException as exc:
+                print(f"RESULT {type(exc).__name__} {time.monotonic() - t0:.1f}")
+            sys.stdout.flush()
+            os._exit(0)
+        """)
+        started = time.monotonic()
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(gold.__file__))))
+        result = [line for line in out.stdout.splitlines() if line.startswith("RESULT")]
+        self.assertEqual(len(result), 1, out.stdout + out.stderr)
+        name, seconds = result[0].split()[1:]
+        self.assertEqual(name, "Terminated", out.stdout + out.stderr)
+        self.assertLess(float(seconds), 10.0)  # raised at once, not after the JVM call returned
+        self.assertNotIn("while sending command", out.stdout + out.stderr)  # Py4J never saw it
+        self.assertLess(time.monotonic() - started, 100)
 
 
 if __name__ == "__main__":

@@ -16,10 +16,11 @@
 #   5. Task 4 (spec task-4 AC19, ADR 0004): checks T4-AC3..T4-AC6, T4-AC8, T4-AC10, T4-AC17 on the running `spark`
 #      service, read with one-shot `compose run spark` spark-sql containers (never `exec` into the job). Since Task 5
 #      they read the Delta bronze tables on MinIO (same contract, same assertions).
-#   6. Task 5 (spec task-5 AC25, ADR 0005): T5-AC1, T5-AC4 on the running stack; then a QUIET WINDOW: the simulator is
+#   6. Task 5 (spec task-5 AC25, ADR 0005): T5-AC1 on the running stack; then a QUIET WINDOW: the simulator is
 #      stopped (and always started again, also on Ctrl-C/failure), after SMOKE_QUIET_SEC the lake must equal Kafka and
 #      Postgres exactly (T5-AC7 bronze, T5-AC9 silver), then one gold run is triggered like `make gold` (the gold
-#      service is stopped around a one-shot run and started again) and T5-AC11/T5-AC12 check gold. At the end
+#      service is stopped around a one-shot run and started again); after it T5-AC4 checks the lake layout (all 12
+#      tables incl. gold) and T5-AC11/T5-AC12 check gold. At the end
 #      T5-AC21 (memory, incl. a gold run) and T5-AC22 (no secret / PII in the logs).
 # Apart from the quiet window and the gold one-shot it never stops services or resets data (Task 2 AC12-AC18/AC23,
 # Task 3 AC9/AC12-AC15/AC18/AC22, Task 5 AC15-AC18 are manual).
@@ -38,7 +39,10 @@
 #                           T0-anchored checks AC7/AC8/AC9/AC22 FAIL – that is how the check itself is tested)
 #   SMOKE_QUIET_SEC         default 60 – Task 5 quiet window: seconds between stopping the simulator and reading the
 #                           lake (>= Debezium capture + 2 Spark triggers of 10 s)
-#   BUCKET                  default lake – the lake bucket (= S3_BUCKET in .env)
+#   BUCKET                  the lake bucket; default = S3_BUCKET from the environment, else S3_BUCKET from .env (only
+#                           that key is read), else lake – the same precedence docker compose uses for the services
+#   SMOKE_GOLD_RUNS         default 3 – T5-AC21: distinct gold runs the memory sampler must cover (spec AC21)
+#   SMOKE_GOLD_WAIT_SEC     default 240 – T5-AC21: how long to wait for one gold service run to finish
 # Needs on the host: bash, docker compose, python3 (no jq, no host ports: everything runs through `compose exec`,
 # so the test also works for a second project whose host ports differ).
 set -u
@@ -47,7 +51,17 @@ COMPOSE="${COMPOSE:-docker compose}"
 SMOKE_MIN_STREAM_SEC="${SMOKE_MIN_STREAM_SEC:-300}"
 SMOKE_READY_SEC="${SMOKE_READY_SEC:-300}"
 SMOKE_QUIET_SEC="${SMOKE_QUIET_SEC:-60}"
+# Bucket: same precedence as compose's ${S3_BUCKET:-lake} (shell env over .env). Only the S3_BUCKET line of .env is
+# read (never the whole file, which holds secrets); quotes, CR and an unquoted ` # comment` are stripped like compose does.
+env_bucket() {
+    [ -f .env ] || return 0
+    sed -n 's/^[[:space:]]*S3_BUCKET[[:space:]]*=[[:space:]]*//p' .env | tail -n 1 \
+        | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' | tr -d "\r\"'"
+}
+BUCKET="${BUCKET:-${S3_BUCKET:-$(env_bucket)}}"
 BUCKET="${BUCKET:-lake}"
+SMOKE_GOLD_RUNS="${SMOKE_GOLD_RUNS:-3}"
+SMOKE_GOLD_WAIT_SEC="${SMOKE_GOLD_WAIT_SEC:-240}"
 CONNECTOR=shop-postgres-cdc
 TABLES="customers products orders"
 
@@ -853,31 +867,6 @@ else
     fail T5-AC1 "ps=[$ac1_ps] latest/bitnami=$ac1_bad minio_image=[$ac1_minio_img] server=[$ac1_srv] client=[$ac1_cli] init_last_line=[$ac1_init] buckets=[$ac1_ls]"
 fi
 
-# T5-AC4 – lake layout: bronze/ silver/ gold/ _checkpoints/; every table has a Delta log with commits; one checkpoint
-# dir per streaming query. Any commit file counts (Delta's log cleanup removes old commit files after 30 days).
-T5_TABLES="bronze/customers bronze/products bronze/orders silver/customers silver/products silver/orders
-gold/dim_customer gold/dim_product gold/dim_date gold/fact_orders gold/agg_daily_sales gold/agg_order_flow_1m"
-T5_QUERIES="changes_customers changes_orders changes_products order_flow_1m order_flow_1m_console"
-ac4_out=$(MCSH "b=local/$BUCKET
-echo \"top \$(mc ls \$b/ | awk '{print \$NF}' | tr '\n' ' ')\"
-for t in $(echo $T5_TABLES); do
-  if mc ls \$b/\$t/_delta_log/ 2>/dev/null | grep -q '[0-9]\\{20\\}\\.json\$'; then echo \"tbl \$t ok\"; else echo \"tbl \$t missing\"; fi
-done
-echo \"ckpt \$(mc ls \$b/_checkpoints/ | awk '{print \$NF}' | tr -d / | sort | tr '\n' ' ')\"" 2>/dev/null | tr -d '\r')
-ac4_top=$(printf '%s\n' "$ac4_out" | sed -n 's/^top //p')
-ac4_missing=$(printf '%s\n' "$ac4_out" | awk '$1 == "tbl" && $3 != "ok" {printf "%s ", $2}')
-ac4_ntbl=$(printf '%s\n' "$ac4_out" | awk '$1 == "tbl" && $3 == "ok"' | wc -l)
-ac4_ckpt=$(printf '%s\n' "$ac4_out" | sed -n 's/^ckpt //p')
-ac4_ok=1
-for p in bronze/ silver/ gold/ _checkpoints/; do printf '%s' "$ac4_top" | grep -qE "(^| )$p( |$)" || ac4_ok=0; done
-[ "$ac4_ntbl" = 12 ] && [ -z "$ac4_missing" ] || ac4_ok=0
-[ "$ac4_ckpt" = "$(echo $T5_QUERIES) " ] || ac4_ok=0
-if [ "$ac4_ok" = 1 ]; then
-    pass T5-AC4 "top: $ac4_top| 12 Delta tables with _delta_log | checkpoints: $ac4_ckpt"
-else
-    fail T5-AC4 "top=[$ac4_top] tables_ok=$ac4_ntbl/12 missing=[$ac4_missing] checkpoints=[$ac4_ckpt] (want [$T5_QUERIES])"
-fi
-
 # ---- quiet window: the simulator is stopped, so Postgres, Kafka and the lake must agree EXACTLY ------------------------
 info "Task 5 quiet window: stopping the simulator for ${SMOKE_QUIET_SEC}s (it is started again afterwards)"
 SIM_STOPPED=1
@@ -904,6 +893,33 @@ $COMPOSE run --rm --no-deps -T gold python3 -m app.gold >"$TMP/gold.log" 2>&1
 gold_rc=$?
 gold_s=$(( $(date +%s) - gold_t0 ))
 gold_line=$(grep -m1 -oE 'gold run status=[a-z]+.*' "$TMP/gold.log" | cut -c1-400)
+
+# T5-AC4 – lake layout: bronze/ silver/ gold/ _checkpoints/; every table has a Delta log with commits; one checkpoint
+# dir per streaming query. Any commit file counts (Delta's log cleanup removes old commit files after 30 days).
+# Checked only AFTER the gold one-shot above (review nit 5): right after a clean start the gold service may not have
+# finished its first run yet, so the 5 gold batch tables would not exist and the check would false-FAIL.
+T5_TABLES="bronze/customers bronze/products bronze/orders silver/customers silver/products silver/orders
+gold/dim_customer gold/dim_product gold/dim_date gold/fact_orders gold/agg_daily_sales gold/agg_order_flow_1m"
+T5_QUERIES="changes_customers changes_orders changes_products order_flow_1m order_flow_1m_console"
+ac4_out=$(MCSH "b=local/$BUCKET
+echo \"top \$(mc ls \$b/ | awk '{print \$NF}' | tr '\n' ' ')\"
+for t in $(echo $T5_TABLES); do
+  if mc ls \$b/\$t/_delta_log/ 2>/dev/null | grep -q '[0-9]\\{20\\}\\.json\$'; then echo \"tbl \$t ok\"; else echo \"tbl \$t missing\"; fi
+done
+echo \"ckpt \$(mc ls \$b/_checkpoints/ | awk '{print \$NF}' | tr -d / | sort | tr '\n' ' ')\"" 2>/dev/null | tr -d '\r')
+ac4_top=$(printf '%s\n' "$ac4_out" | sed -n 's/^top //p')
+ac4_missing=$(printf '%s\n' "$ac4_out" | awk '$1 == "tbl" && $3 != "ok" {printf "%s ", $2}')
+ac4_ntbl=$(printf '%s\n' "$ac4_out" | awk '$1 == "tbl" && $3 == "ok"' | wc -l)
+ac4_ckpt=$(printf '%s\n' "$ac4_out" | sed -n 's/^ckpt //p')
+ac4_ok=1
+for p in bronze/ silver/ gold/ _checkpoints/; do printf '%s' "$ac4_top" | grep -qE "(^| )$p( |$)" || ac4_ok=0; done
+[ "$ac4_ntbl" = 12 ] && [ -z "$ac4_missing" ] || ac4_ok=0
+[ "$ac4_ckpt" = "$(echo $T5_QUERIES) " ] || ac4_ok=0
+if [ "$ac4_ok" = 1 ]; then
+    pass T5-AC4 "top: $ac4_top| 12 Delta tables with _delta_log | checkpoints: $ac4_ckpt"
+else
+    fail T5-AC4 "top=[$ac4_top] tables_ok=$ac4_ntbl/12 missing=[$ac4_missing] checkpoints=[$ac4_ckpt] (want [$T5_QUERIES])"
+fi
 
 # Every Task 5 SQL in ONE spark-sql container (one JVM start): bronze, silver and gold of the same quiet state.
 qdirs=$(MCSH "for t in customers products orders; do mc stat local/$BUCKET/bronze/quarantine/\$t/_delta_log/00000000000000000000.json >/dev/null 2>&1 && echo \$t; done" \
@@ -934,6 +950,7 @@ q="$q SELECT 'day_fact', order_date_key, count(*), count_if(status = 'CANCELLED'
 SPARK_SQL "$q" >"$TMP/t5.tsv"
 
 GOLD_STOPPED=""
+gold_restart_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # T5-AC21 waits for the boot run that this start triggers
 $COMPOSE start gold >/dev/null 2>&1 || info "could not start the gold service again"
 SIM_STOPPED=""
 $COMPOSE start simulator >/dev/null 2>&1 || info "could not start the simulator again"
@@ -1004,6 +1021,57 @@ else
     fail T5-AC12 "agg=[$ag_n $ag_c $ag_r] fact=[$fk_n $fk_c $fk_r purged=$fk_purged live=$fk_live] pg=[orders=$pg_n revenue=$pg_rev] rate_type=$rate_type day agg=[$day_agg] fact=[$day_fact]"
 fi
 
+# ---- T5-AC21 preparation: the memory sampler must cover >= SMOKE_GOLD_RUNS distinct gold runs (spec AC21) ----------
+# A run = a stretch of consecutive `#sample` snapshots in which one gold container (the service `<p>-gold-1` or a
+# one-shot `<p>-gold-run-<id>`) uses > 300 MiB (a gold JVM is running; the scheduler alone is ~30 MiB). Prints the count.
+gold_runs_sampled() {
+    python3 -c '
+import sys, re
+path, prefix = sys.argv[1], sys.argv[2]
+UNIT = {"B": 1 / 2**20, "KiB": 1 / 1024, "kB": 1 / 1024, "MiB": 1, "MB": 1, "GiB": 1024, "GB": 1024}
+def mib(text):
+    m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", text.strip())
+    return float(m.group(1)) * UNIT.get(m.group(2), 1) if m else 0.0
+gold_re = re.compile(re.escape(prefix) + r"-gold-(?:[0-9]+|run-[0-9a-f]+)")
+samples, cur = [], None
+for line in open(path):
+    line = line.strip()
+    if line.startswith("#sample"):
+        cur = set(); samples.append(cur); continue
+    parts = line.split(";")
+    if len(parts) == 3 and cur is not None and gold_re.fullmatch(parts[0]) and mib(parts[1].split("/")[0]) > 300.0:
+        cur.add(parts[0])
+runs, prev = 0, set()
+for active in samples:
+    runs += len(active - prev)      # a container that was not active in the previous snapshot starts a new run
+    prev = active
+print(runs)' "$TMP/stats.txt" "$1" 2>/dev/null || echo 0
+}
+# Waits until the gold service logs a run result after $1 (RFC 3339), at most SMOKE_GOLD_WAIT_SEC. 0 = a run finished.
+wait_gold_run() {
+    local end=$(( $(date +%s) + SMOKE_GOLD_WAIT_SEC ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        $COMPOSE logs --no-log-prefix --since "$1" gold 2>/dev/null | grep -q 'gold run status=' && return 0
+        sleep 5
+    done
+    return 1
+}
+# The gold service started a run right after the quiet window (it runs once at start). Let it finish (never stop a run
+# midway), then, while fewer than SMOKE_GOLD_RUNS runs were sampled, restart the IDLE service: it runs again at once.
+# Only the service writes gold here (single writer, ADR 0005 section 4). Cost: ~30-60 s per extra run, usually 0-1.
+gold_prefix=$(docker inspect -f '{{.Name}}' "$($COMPOSE ps -q gold)" 2>/dev/null | sed 's|^/||; s|-gold-[0-9]*$||')
+wait_gold_run "$gold_restart_ts" || info "T5-AC21: the gold boot run after the quiet window did not finish in ${SMOKE_GOLD_WAIT_SEC}s"
+gold_extra=0
+while [ "$(gold_runs_sampled "$gold_prefix")" -lt "$SMOKE_GOLD_RUNS" ] && [ "$gold_extra" -lt "$SMOKE_GOLD_RUNS" ]; do
+    gold_extra=$((gold_extra + 1))
+    info "T5-AC21: $(gold_runs_sampled "$gold_prefix") gold run(s) sampled so far, restarting the idle gold service for one more run"
+    GOLD_STOPPED=1
+    $COMPOSE restart gold >/dev/null 2>&1
+    GOLD_STOPPED=""
+    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    wait_gold_run "$since" || { info "T5-AC21: gold run did not finish in ${SMOKE_GOLD_WAIT_SEC}s"; break; }
+done
+
 # T3-AC20 – resources: peak memory over the whole test (sampler started at the top), explicit consumer limit,
 # no OOM kill anywhere in the project.
 stop_sampler
@@ -1068,8 +1136,8 @@ else
 fi
 
 # T5-AC21 – resources with the lake (ADR 0005 section 7): spark, minio and gold peaks < 90 % of their own mem_limit
-# (docker's MemPerc is relative to the container limit), a gold JVM run was actually sampled (gold > 300 MiB, the
-# scheduler alone is ~30 MiB), and the whole stack's SIMULTANEOUS usage (sum per `#sample` snapshot over the services
+# (docker's MemPerc is relative to the container limit), >= SMOKE_GOLD_RUNS distinct gold JVM runs were sampled (gold
+# > 300 MiB, the scheduler alone is ~30 MiB; see gold_runs_sampled), and the whole stack's SIMULTANEOUS usage (sum per `#sample` snapshot over the services
 # plus the gold one-shot container) stays <= 6 GiB, also while a gold run is active. No OOM kill.
 ac21=$(python3 -c '
 import sys, re, collections
@@ -1103,14 +1171,15 @@ print("%.1f %.0f %.1f %.0f %.1f %.0f %.0f %.0f %d %d" % (pct["spark"], peak["spa
       pct["gold"], peak["gold"], sim, sim_gold, len(gold_samples), len(samples)))' \
     "$TMP/stats.txt" "${spark_name%-spark-*}" 2>/dev/null)
 read -r a_sp_pct a_sp a_mi_pct a_mi a_go_pct a_go a_sim a_sim_gold a_gold_n a_n <<<"${ac21:-0 0 0 0 0 0 0 0 0 0}"
+a_runs=$(gold_runs_sampled "${spark_name%-spark-*}")
 minio_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q minio)" 2>/dev/null)
 gold_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q gold)" 2>/dev/null)
-if [ "${a_gold_n:-0}" -gt 0 ] && [ "${minio_limit:-0}" -gt 0 ] && [ "${gold_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ] \
+if [ "${a_gold_n:-0}" -gt 0 ] && [ "${a_runs:-0}" -ge "$SMOKE_GOLD_RUNS" ] && [ "${minio_limit:-0}" -gt 0 ] && [ "${gold_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ] \
    && python3 -c 'import sys; a = [float(x) for x in sys.argv[1:]]; sys.exit(0 if max(a[:3]) < 90 and a[3] <= 6144 else 1)' \
         "$a_sp_pct" "$a_mi_pct" "$a_go_pct" "$a_sim"; then
-    pass T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% | minio ${a_mi}MiB=${a_mi_pct}% | gold ${a_go}MiB=${a_go_pct}% (< 90% each) | stack simultaneous max ${a_sim}MiB, with a gold run active ${a_sim_gold}MiB (<= 6144) over $a_gold_n gold-active of $a_n samples | OOMKilled=0"
+    pass T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% | minio ${a_mi}MiB=${a_mi_pct}% | gold ${a_go}MiB=${a_go_pct}% (< 90% each) | stack simultaneous max ${a_sim}MiB, with a gold run active ${a_sim_gold}MiB (<= 6144) over $a_gold_n gold-active of $a_n samples = $a_runs distinct gold runs (>= $SMOKE_GOLD_RUNS) | OOMKilled=0"
 else
-    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% minio ${a_mi}MiB=${a_mi_pct}% (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}% (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0) | OOMKilled containers=$ooms"
+    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% minio ${a_mi}MiB=${a_mi_pct}% (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}% (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0), distinct gold runs=${a_runs:-0} (need >= $SMOKE_GOLD_RUNS) | OOMKilled containers=$ooms"
 fi
 
 # T5-AC22 – no secret and no customer PII in the logs of spark, gold, minio, minio-init. The secrets are read into shell
