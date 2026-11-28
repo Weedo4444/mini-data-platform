@@ -105,7 +105,7 @@ git clone <repo-url> mini-data-platform && cd mini-data-platform
 make env                 # creates .env (mode 600) with random passwords and MinIO access keys; prints key names only
 docker compose up -d     # builds the 5 project images on first use, then starts everything (or: make up)
 docker compose ps -a     # wait: every service "(healthy)", connect-init and minio-init "Exited (0)"
-make status              # one-screen overview; exit 0 = all OK (2 = something still starting, try again)
+make status              # one-screen overview; exit 0 = all OK (else the last line names what is not OK yet)
 make test                # optional, ~9-12 min: end-to-end smoke test, run after >= 5 min of streaming
 ```
 `make env` never overwrites an existing `.env`; it prints `make env: .env exists, kept unchanged` (plus a WARNING per
@@ -726,8 +726,11 @@ container logs ≤ 30 MB each (`json-file` 10 MB × 3); MinIO grows until mainte
 
 **Daily check.** `make status` prints, per service, state / health / restarts / OOM, the exit codes of both one-shots,
 connector + task state, the CDC heartbeat and the freshness of every lake layer (`OK flowing`, `OK idle`, `STALE`,
-`DOWN`, `UNKNOWN`). Exit 0 = all OK, 1 = something is `DOWN` or `STALE` (the summary line names it), 2 = only `UNKNOWN`
-(still starting). A quiet source (simulator stopped) is `OK idle`, not `STALE`. Logs: `make logs SVC=<service>`.
+`DOWN`, `UNKNOWN`). The last line is the summary, e.g. `status=DOWN not_ok=consumer`. `make status` exits 0 when all
+lines are OK and 2 otherwise (GNU make reports every failure as 2). For the exact code call the script:
+`COMPOSE="docker compose" BUCKET=lake python3 infra/status/status.py` → 0 = all OK, 1 = something `DOWN` or `STALE`,
+2 = only `UNKNOWN` (still starting). A quiet source (simulator stopped) is `OK idle`, not `STALE`. Logs:
+`make logs SVC=<service>`.
 
 **Failure modes** (symptom → check → fix; "auto" = no command needed)
 

@@ -49,8 +49,10 @@ d.cleanup()' $(wildcard $(CHECK_PY)) && echo "check: python syntax OK" || { echo
 	if [ $$rc -eq 0 ]; then echo "check: ALL OK"; else echo "check: FAILED" >&2; fi; \
 	exit $$rc
 
-# Read-only overview (ADR 0006 section 3, spec D2): exit 0 all OK, 1 any DOWN/STALE, 2 only UNKNOWN beside OK.
-status: ## one-screen health + pipeline freshness overview (read-only; exit 0 = all OK, 1 = DOWN/STALE, 2 = UNKNOWN)
+# Read-only overview (ADR 0006 section 3, spec D2). The script exits 0 all OK, 1 any DOWN/STALE, 2 only UNKNOWN beside
+# OK, but GNU make turns EVERY failing recipe into exit 2, so through make: 0 = all OK, 2 = not all OK, and the summary
+# line (status=DOWN|STALE|UNKNOWN not_ok=...) says which. Scripts that need the exact code call the script directly.
+status: ## one-screen health + pipeline freshness overview (read-only; exit 0 = all OK; the last line names what is not)
 	@COMPOSE="$(COMPOSE)" BUCKET="$(BUCKET)" python3 infra/status/status.py
 
 # Unit test commands as variables, so `unit-test` gets each suite's real exit code (a sub-make would turn every

@@ -937,7 +937,9 @@ for t in $TABLES; do
     printf '%s\n' "$qdirs" | grep -qx "$t" && q="$q SELECT 'q', '$t', count(*) FROM $(D bronze/quarantine/$t);"
     q="$q SELECT 'cnt', '$t', count(*), count(DISTINCT kafka_offset), min(kafka_offset), max(kafka_offset) FROM $(D bronze/$t);"
 done
-q="$q SELECT 'o', count(*), count(DISTINCT order_id), sum(order_id), sum(total_amount), sum(unix_micros(updated_ts)) FROM $(D silver/orders);"
+# The microsecond checksum is summed as DECIMAL(38,0): a bigint sum over ~5 000+ orders (each ~1.8e15 us) overflows
+# Spark's LONG and wraps negative, while PostgreSQL's sum(bigint) is an exact numeric (found in Task 6 integration).
+q="$q SELECT 'o', count(*), count(DISTINCT order_id), sum(order_id), sum(total_amount), sum(CAST(unix_micros(updated_ts) AS DECIMAL(38,0))) FROM $(D silver/orders);"
 q="$q SELECT 'os', concat_ws(' ', sort_array(collect_list(concat(status, '=', n)))) FROM (SELECT status, count(*) n FROM $(D silver/orders) GROUP BY 1);"
 q="$q SELECT 'c', count(*), count(DISTINCT customer_id), sum(customer_id), count_if(city IS NULL) FROM $(D silver/customers);"
 q="$q SELECT 'p', count(*), count(DISTINCT product_id), sum(product_id) FROM $(D silver/products);"
@@ -1119,6 +1121,36 @@ else
     fail T3-AC20 "schema-registry peak ${sr_mib}MiB = ${sr_pct}% | consumer peak ${cons_mib}MiB mem_limit=${cons_limit:-<none>} | OOMKilled containers=$ooms | samples=${n_samples:-0}"
 fi
 
+# B3 memory rule (spec task-6 AC10, ADR 0006 section 7): `docker stats` includes reclaimable page cache and slab, so
+# a peak >= 90 % of mem_limit alone is not a failure (minio fills its limit with page cache, spark with slab). Then the
+# service passes if its NON-reclaimable memory (cgroup v2 memory.stat: anon + kernel - slab_reclaimable), read right
+# after the run, is < 90 % of the limit and memory.events oom_kill = 0. Prints "<pct> <oom_kill>", nothing if unreadable.
+nonrecl() {
+    local id d
+    id=$(docker inspect -f '{{.Id}}' "$($COMPOSE ps -q "$1")" 2>/dev/null) || return 0
+    for d in "/sys/fs/cgroup/system.slice/docker-$id.scope" "/sys/fs/cgroup/docker/$id"; do
+        [ -r "$d/memory.stat" ] || continue
+        awk -v lim="$(cat "$d/memory.max" 2>/dev/null)" -v oom="$(awk '$1 == "oom_kill" {print $2}' "$d/memory.events" 2>/dev/null)" \
+            '$1 == "anon" {a = $2} $1 == "kernel" {k = $2} $1 == "slab_reclaimable" {s = $2}
+             END {if (lim + 0 > 0) printf "%.1f %d\n", 100 * (a + k - s) / lim, oom + 0}' "$d/memory.stat"
+        return 0
+    done
+}
+# effpct <service> <docker-stats peak pct>: sets EFF = the pct the < 90 % rule is applied to (see nonrecl) and B3_NOTE.
+# Called directly (not in $(...)), so both variables reach the caller.
+effpct() {
+    B3_NOTE=""
+    if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= 90 else 1)' "$2"; then
+        local nr oom
+        read -r nr oom <<<"$(nonrecl "$1")"
+        if [ -n "${nr:-}" ] && [ "${oom:-1}" = 0 ]; then
+            B3_NOTE=" (docker stats ${2}%, non-reclaimable ${nr}%, oom_kill=0)"; EFF=$nr; return
+        fi
+        B3_NOTE=" (non-reclaimable ${nr:-unreadable}%, oom_kill=${oom:-?})"
+    fi
+    EFF=$2
+}
+
 # T4-AC17 – resources: spark peak < 90 % of its explicit mem_limit, whole-stack peak (sum of per-container peaks of
 # the project's long-running services) <= 6 GiB, no OOM kill (sampler data of the whole test run)
 spark_name=$(docker inspect -f '{{.Name}}' "$($COMPOSE ps -q spark)" 2>/dev/null | sed 's|^/||')
@@ -1142,14 +1174,16 @@ svc = {n: v for n, v in peak.items() if re.fullmatch(re.escape(prefix) + r"-[a-z
 print("%.1f %.0f %.0f %d" % (pct, peak.get(spark, 0), sum(svc.values()), len(svc)))' \
     "$TMP/stats.txt" "$spark_name" "${spark_name%-spark-*}" 2>/dev/null)
 read -r sp_pct sp_mib stack_mib n_svc <<<"${ac17:-0 0 0 0}"
-if [ "${spark_limit:-0}" -gt 0 ] && [ "${sp_mib%.*}" -gt 0 ] && python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 90 and float(sys.argv[2]) <= 6144 else 1)' "$sp_pct" "$stack_mib" \
+effpct spark "$sp_pct"; sp_eff=$EFF; sp_note=$B3_NOTE
+if [ "${spark_limit:-0}" -gt 0 ] && [ "${sp_mib%.*}" -gt 0 ] && python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 90 and float(sys.argv[2]) <= 6144 else 1)' "$sp_eff" "$stack_mib" \
    && [ "$ooms" = 0 ]; then
-    pass T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% of mem_limit $((spark_limit / 1048576))MiB (< 90%) | stack peak ${stack_mib}MiB over $n_svc services (<= 6144) | OOMKilled=0"
+    pass T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% of mem_limit $((spark_limit / 1048576))MiB${sp_note} (< 90%) | stack peak ${stack_mib}MiB over $n_svc services (<= 6144) | OOMKilled=0"
 else
-    fail T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}% mem_limit=${spark_limit:-<none>} | stack peak ${stack_mib}MiB over $n_svc services | OOMKilled containers=$ooms"
+    fail T4-AC17 "spark peak ${sp_mib}MiB = ${sp_pct}%${sp_note} mem_limit=${spark_limit:-<none>} | stack peak ${stack_mib}MiB over $n_svc services | OOMKilled containers=$ooms"
 fi
 
 # T5-AC21 – resources with the lake (ADR 0005 section 7): spark, minio and gold peaks < 90 % of their own mem_limit
+# (since Task 6 with the B3 rule above: a docker-stats peak >= 90 % passes on non-reclaimable < 90 % and oom_kill = 0)
 # (docker's MemPerc is relative to the container limit), >= SMOKE_GOLD_RUNS distinct gold JVM runs were sampled (gold
 # > 300 MiB, the scheduler alone is ~30 MiB; see gold_runs_sampled), and the whole stack's SIMULTANEOUS usage (sum per `#sample` snapshot over the services
 # plus the gold one-shot container) stays <= 6 GiB, also while a gold run is active. No OOM kill.
@@ -1188,12 +1222,15 @@ read -r a_sp_pct a_sp a_mi_pct a_mi a_go_pct a_go a_sim a_sim_gold a_gold_n a_n 
 a_runs=$(gold_runs_sampled "${spark_name%-spark-*}")
 minio_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q minio)" 2>/dev/null)
 gold_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q gold)" 2>/dev/null)
+effpct spark "$a_sp_pct"; a_sp_eff=$EFF; a_sp_note=$B3_NOTE
+effpct minio "$a_mi_pct"; a_mi_eff=$EFF; a_mi_note=$B3_NOTE
+effpct gold "$a_go_pct"; a_go_eff=$EFF; a_go_note=$B3_NOTE
 if [ -z "$gold_boot_timeout" ] && [ "${a_gold_n:-0}" -gt 0 ] && [ "${a_runs:-0}" -ge "$SMOKE_GOLD_RUNS" ] && [ "${minio_limit:-0}" -gt 0 ] && [ "${gold_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ] \
    && python3 -c 'import sys; a = [float(x) for x in sys.argv[1:]]; sys.exit(0 if max(a[:3]) < 90 and a[3] <= 6144 else 1)' \
-        "$a_sp_pct" "$a_mi_pct" "$a_go_pct" "$a_sim"; then
-    pass T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% | minio ${a_mi}MiB=${a_mi_pct}% | gold ${a_go}MiB=${a_go_pct}% (< 90% each) | stack simultaneous max ${a_sim}MiB, with a gold run active ${a_sim_gold}MiB (<= 6144) over $a_gold_n gold-active of $a_n samples = $a_runs distinct gold runs (>= $SMOKE_GOLD_RUNS) | OOMKilled=0"
+        "$a_sp_eff" "$a_mi_eff" "$a_go_eff" "$a_sim"; then
+    pass T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}%${a_sp_note} | minio ${a_mi}MiB=${a_mi_pct}%${a_mi_note} | gold ${a_go}MiB=${a_go_pct}%${a_go_note} (< 90% each) | stack simultaneous max ${a_sim}MiB, with a gold run active ${a_sim_gold}MiB (<= 6144) over $a_gold_n gold-active of $a_n samples = $a_runs distinct gold runs (>= $SMOKE_GOLD_RUNS) | OOMKilled=0"
 else
-    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% minio ${a_mi}MiB=${a_mi_pct}% (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}% (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0), distinct gold runs=${a_runs:-0} (need >= $SMOKE_GOLD_RUNS)${gold_boot_timeout:+ | gold boot run after the quiet window not finished in ${SMOKE_GOLD_WAIT_SEC}s, extra runs skipped (no restart mid-run)} | OOMKilled containers=$ooms"
+    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}%${a_sp_note} minio ${a_mi}MiB=${a_mi_pct}%${a_mi_note} (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}%${a_go_note} (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0), distinct gold runs=${a_runs:-0} (need >= $SMOKE_GOLD_RUNS)${gold_boot_timeout:+ | gold boot run after the quiet window not finished in ${SMOKE_GOLD_WAIT_SEC}s, extra runs skipped (no restart mid-run)} | OOMKilled containers=$ooms"
 fi
 
 # T5-AC22 – no secret and no customer PII in the logs of spark, gold, minio, minio-init. The secrets are read into shell
