@@ -1,0 +1,58 @@
+# C1 PostgreSQL catalog: shop tables, constraints, indexes, identity, replica identity, publication, slot
+## columns: table|ordinal|name|data_type|precision|scale|char_len|datetime_precision|nullable|is_identity|identity_generation|default
+customers|1|customer_id|integer|32|0|||NO|YES|BY DEFAULT|
+customers|2|first_name|text|||||NO|NO||
+customers|3|last_name|text|||||NO|NO||
+customers|4|email|text|||||NO|NO||
+customers|5|city|text|||||YES|NO||
+customers|6|country|text|||||NO|NO||
+customers|7|is_active|boolean|||||NO|NO||
+customers|8|signup_ts|timestamp with time zone||||6|NO|NO||
+orders|1|order_id|integer|32|0|||NO|YES|BY DEFAULT|
+orders|2|customer_id|integer|32|0|||NO|NO||
+orders|3|product_id|integer|32|0|||NO|NO||
+orders|4|quantity|integer|32|0|||NO|NO||
+orders|5|unit_price|numeric|10|2|||NO|NO||
+orders|6|total_amount|numeric|10|2|||NO|NO||
+orders|7|status|text|||||NO|NO||
+orders|8|payment_method|text|||||NO|NO||
+orders|9|is_gift|boolean|||||NO|NO||
+orders|10|order_ts|timestamp with time zone||||6|NO|NO||
+orders|11|updated_ts|timestamp with time zone||||6|NO|NO||
+products|1|product_id|integer|32|0|||NO|YES|BY DEFAULT|
+products|2|sku|text|||||NO|NO||
+products|3|product_name|text|||||NO|NO||
+products|4|category|text|||||NO|NO||
+products|5|unit_price|numeric|10|2|||NO|NO||
+products|6|weight_kg|numeric|10|3|||NO|NO||
+products|7|stock_qty|integer|32|0|||NO|NO||
+products|8|is_available|boolean|||||NO|NO||
+products|9|created_ts|timestamp with time zone||||6|NO|NO||
+## constraints: table|name|type|definition
+customers|customers_pkey|p|PRIMARY KEY (customer_id)
+orders|orders_customer_id_fkey|f|FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+orders|orders_pkey|p|PRIMARY KEY (order_id)
+orders|orders_product_id_fkey|f|FOREIGN KEY (product_id) REFERENCES products(product_id)
+products|products_pkey|p|PRIMARY KEY (product_id)
+## indexes: table|name|definition
+customers|customers_pkey|CREATE UNIQUE INDEX customers_pkey ON public.customers USING btree (customer_id)
+orders|orders_customer_id_idx|CREATE INDEX orders_customer_id_idx ON public.orders USING btree (customer_id)
+orders|orders_pkey|CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (order_id)
+orders|orders_product_id_idx|CREATE INDEX orders_product_id_idx ON public.orders USING btree (product_id)
+products|products_pkey|CREATE UNIQUE INDEX products_pkey ON public.products USING btree (product_id)
+## identity sequences (definition only, never last_value): sequence|table|column|type|start|min|max|increment|cycle|cache
+customers_customer_id_seq|customers|customer_id|integer|1|1|2147483647|1|f|1
+orders_order_id_seq|orders|order_id|integer|1|1|2147483647|1|f|1
+products_product_id_seq|products|product_id|integer|1|1|2147483647|1|f|1
+## replica identity (f = FULL): table|relreplident
+customers|f
+orders|f
+products|f
+## publications: name|all_tables|insert|update|delete|truncate|via_root
+shop_cdc_publication|t|t|t|t|t|f
+## publication tables: publication|schema|table
+shop_cdc_publication|public|customers
+shop_cdc_publication|public|orders
+shop_cdc_publication|public|products
+## replication slots (no LSN, no active flag): name|plugin|type|database|temporary|two_phase
+shop_cdc_slot|pgoutput|logical|shop|f|f

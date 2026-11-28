@@ -1,0 +1,13 @@
+2026-11-28T17:25:16Z
+cdc-watchdog Up 4 minutes (healthy)
+connect Up 4 minutes (healthy)
+connect-init Exited (0) 25 minutes ago
+consumer Up 4 minutes (healthy)
+gold Up 4 minutes (healthy)
+kafka Up 4 minutes (healthy)
+minio Up 4 minutes (healthy)
+minio-init Exited (0) 17 minutes ago
+postgres Up 4 minutes (healthy)
+schema-registry Up 4 minutes (healthy)
+simulator Up 4 minutes (healthy)
+spark Exited (1) 4 minutes ago

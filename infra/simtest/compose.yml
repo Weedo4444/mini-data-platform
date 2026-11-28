@@ -1,0 +1,53 @@
+# Disposable PostgreSQL for the simulator's DB tests (Task 6 F14, ADR 0006 section 1).
+# Always run through infra/simtest/run.sh (= `make simulator-test`), which uses the project name `mdp-simtest`,
+# generates SIMTEST_PG_PASSWORD per run and always ends with `down -v`.
+# - No `name:` and no shared network: the project gets its own default network, so `postgres` (the platform's server)
+#   does not resolve here and the tests cannot reach the stack's database or pg_data.
+# - No `ports:`: nothing is published on the host, so a parallel stack or a host Postgres never conflicts.
+# - PGDATA on tmpfs: covers the image's VOLUME (no anonymous volume is left behind) and makes the start fast.
+# - The tests run against the shipped simulator image (same tag as the stack); only the test files and the seed
+#   CSVs are mounted, read-only, with the shared SELinux label `z` (`Z` would lock the running stack out of ./data).
+
+services:
+  simtest-db:
+    image: postgres:16.16-trixie
+    environment:
+      POSTGRES_USER: simtest
+      POSTGRES_DB: simtest
+      POSTGRES_PASSWORD: ${SIMTEST_PG_PASSWORD:?run via infra/simtest/run.sh (it generates SIMTEST_PG_PASSWORD)}
+    tmpfs:
+      - /var/lib/postgresql/data:size=256m
+    mem_limit: 256m
+    healthcheck:
+      # TCP, not the socket: the init phase runs a socket-only temporary server (same reason as the stack).
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U simtest -d simtest"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  simtest:
+    build:
+      context: ../../simulator
+    image: mini-data-platform-simulator:1.0.0
+    entrypoint: ["python"]
+    command: ["-m", "unittest", "discover", "-s", "simulator/tests", "-t", ".", "-v"]
+    environment:
+      SIMTEST_PG_HOST: simtest-db
+      SIMTEST_PG_PASSWORD: ${SIMTEST_PG_PASSWORD:?run via infra/simtest/run.sh (it generates SIMTEST_PG_PASSWORD)}
+    volumes:
+      - ../../simulator/tests:/app/simulator/tests:ro,z
+      - ../../data:/app/data:ro,z
+    mem_limit: 256m
+    depends_on:
+      simtest-db:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

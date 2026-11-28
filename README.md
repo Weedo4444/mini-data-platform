@@ -11,72 +11,144 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 - [x] Task 3 – Kafka + Schema Registry + consumer – [release report](docs/handovers/task-3-release.md)
 - [x] Task 4 – Spark Structured Streaming – [release report](docs/handovers/task-4-release.md)
 - [x] Task 5 – MinIO + Delta Lake – [release report](docs/handovers/task-5-release.md)
-- [ ] Task 6 – Automation & reliability
+- [x] Task 6 – Automation & reliability – [release report](docs/handovers/task-6-release.md)
 
 ## Architecture
-_To be completed by the agents (diagram + description)._
+
+```
+                    ┌──────────────┐  INSERT / UPDATE / DELETE   ┌───────────────────────────┐
+ data/*.csv ──────▶ │  simulator   │ ──────────────────────────▶ │ postgres (wal_level=      │
+ (seed, 3 tables)   └──────────────┘                             │ logical, pg_data)         │
+                                                                 └─────────────┬─────────────┘
+                                                logical replication (pgoutput) │
+                    ┌──────────────┐   PUT config (one-shot)   ┌───────────────▼─────────────┐
+                    │ connect-init │ ────────────────────────▶ │ connect = Debezium 2.7 +    │
+                    └──────────────┘                           │ Confluent AVRO converter    │
+                    ┌──────────────┐   restart FAILED task     │ (Kafka Connect)             │
+                    │ cdc-watchdog │ ────────────────────────▶ └───────────────┬─────────────┘
+                    └──────────────┘                                           │ AVRO (Confluent wire format)
+                                                                               ▼
+       ┌─────────────────┐                        ┌──────────────────────────────────┐
+       │ schema-registry │ ◀─────────────────────▶│ kafka (KRaft, single node,       │
+       │ (_schemas topic)│   schemas / ids        │ volume kafka_data)               │
+       └─────────────────┘                        └───┬──────────────────────────────┘
+       ┌──────────────┐ decode + print ◀──────────────┤ shop.public.{customers,products,orders}
+       │   consumer   │                               │
+       └──────────────┘                               ▼
+   ┌──────────────┐ bucket, policy,  ┌──────────────────────────────────┐
+   │  minio-init  │ Spark user       │ spark (Structured Streaming):    │
+   └──────┬───────┘                  │ strip 5-byte header, from_avro,  │
+          ▼                          │ unwrap envelope, cast, enrich    │
+   ┌──────────────────────────────┐  └────────────────┬─────────────────┘
+   │ minio (S3, minio_data)       │ ◀─────────────────┘ Delta: bronze/<t> (append), silver/<t> (MERGE),
+   │ bucket lake:                 │                     gold/agg_order_flow_1m, _checkpoints/<query>
+   │  bronze/ silver/ gold/       │ ◀─────────────────┐
+   │  _checkpoints/               │                   │ every 5 min: silver + bronze/orders →
+   └──────────────────────────────┘            ┌──────┴───────┐ gold star schema (dim_customer, dim_product,
+                                               │     gold     │ dim_date, fact_orders, agg_daily_sales)
+                                               └──────────────┘
+```
+
+All 12 services run in one compose project (`name: mini-data-platform`) on one user-defined network `platform`.
+Containers talk to each other by service name (`postgres:5432`, `kafka:29092`, `schema-registry:8081`,
+`connect:8083`, `minio:9000`); the host reaches the published ports on `127.0.0.1` only. Decisions per task:
+[ADR 0001](docs/adr/0001-task-1-source-db-and-simulator.md) … [ADR 0006](docs/adr/0006-task-6-automation-reliability.md).
+
+**Service inventory** (derived from `docker compose config`; every service: `json-file` logs `10m × 3`, network
+`platform`, no CPU limit; long-running services `restart: unless-stopped` + healthcheck, one-shots `on-failure:3`):
+
+| Service | Image:tag | Purpose | Host port (127.0.0.1) | Storage | `depends_on` | `mem_limit` |
+|---|---|---|---|---|---|---|
+| `postgres` | `postgres:16.16-trixie` | source database, `wal_level=logical` | 5432 | volume `pg_data` | – | 512m |
+| `simulator` | `mini-data-platform-simulator:1.0.0` (built from `simulator/`) | loads the seed CSVs, then simulates orders (INSERT / UPDATE / DELETE) | – | bind `./data:/data:ro,z` | postgres healthy | 128m |
+| `kafka` | `apache/kafka:3.7.2` | single-node KRaft broker; listeners `kafka:29092` (containers), `localhost:9092` (host) | 9092 | volume `kafka_data`; tmpfs over the image's 2 other VOLUMEs | – | 1g |
+| `schema-registry` | `confluentinc/cp-schema-registry:7.7.13` | AVRO schemas (topic `_schemas`) | 8081 | tmpfs over the image VOLUME | kafka healthy | 768m |
+| `connect` | `mini-data-platform-connect:1.0.0` (built from `connect/`) | Kafka Connect + Debezium Postgres connector + Confluent AVRO converter | 8083 | tmpfs `/kafka/{config,data,logs}`; state in `_connect-*` topics | kafka, schema-registry, postgres healthy | 1g |
+| `connect-init` | `curlimages/curl:8.23.0` | one-shot: registers `shop-postgres-cdc` (idempotent PUT), exits 0 | – | bind `./connect:/connect:ro,z` | connect, simulator healthy | 64m |
+| `cdc-watchdog` | `curlimages/curl:8.23.0` | restarts a FAILED connector/task when Postgres is reachable; gives up loudly after 6 attempts | – | bind `./connect:/connect:ro,z` | connect healthy | 32m |
+| `consumer` | `mini-data-platform-consumer:1.0.0` (built from `consumer/`) | prints the decoded CDC events | – | – | kafka, schema-registry healthy | 256m |
+| `minio` | `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` (built from pinned source, `infra/minio/`) | S3 object store for the Delta lake | 9000 (S3), 9001 (console) | volume `minio_data` | – | 768m |
+| `minio-init` | `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` | one-shot: bucket `lake`, policy `lake-rw`, Spark user, exits 0 | – | tmpfs `/tmp` | minio healthy | 256m |
+| `spark` | `mini-data-platform-spark:1.0.0` (built from `spark/`) | streaming job: bronze, silver, `gold/agg_order_flow_1m` | 4040 (Spark UI) | – (checkpoints in MinIO) | kafka, schema-registry, minio healthy; minio-init completed | 2g |
+| `gold` | `mini-data-platform-spark:1.0.0` (same image as `spark`) | periodic batch job: gold star schema | – | – | minio healthy; minio-init completed | 1536m |
+
+Named volumes: `pg_data`, `kafka_data`, `minio_data` (Docker names them `mini-data-platform_<name>`). Every other
+path an image declares as `VOLUME` is covered by a tmpfs, so `down` + `up` never leaves anonymous volumes behind.
+Project images carry the platform release tag `1.0.0` (semver: patch = fix without a contract change, minor = new
+feature, major = needs `make spark-reset` / `make clean-start`); MinIO keeps its upstream release tag.
 
 ## Deploy from scratch
-_Current scope: Task 1 (`postgres` + `simulator`), Task 2 (`kafka`, `schema-registry`, `connect`, one-shot
-`connect-init`), Task 3 (`consumer`), Task 4 (`spark`) and Task 5 (`minio`, one-shot `minio-init`, `gold`). The full
-version comes in Task 6._
 
-**Prerequisites**
-- Docker Engine with the Compose v2 plugin (`docker compose version`, BuildKit = the default builder), `make`
-  (optional), **6–8 GB free RAM** (memory limits: kafka 1 GB, connect 1 GB, schema-registry 768 MB, consumer 256 MB,
-  spark 2 GB, gold 1.5 GB, minio 768 MB; the whole stack is designed to stay ≤ 6 GB at its peak, i.e. while a gold run
-  is active – ADR 0005 section 7).
-- Internet access on the first build: `connect/Dockerfile` downloads 31 pinned jars (Confluent AVRO converter) from
-  `packages.confluent.io` and Maven Central and checks each SHA-256 from `connect/jars.lock`; `consumer/Dockerfile`
-  installs two pinned wheels from PyPI (`confluent-kafka`, `fastavro`); `spark/Dockerfile` pulls the official
-  `spark:3.5.9-scala2.12-java17-python3-ubuntu` image (~1.9 GB) and downloads 9 pinned jars (~300 MB: Kafka source,
-  AVRO, Delta Lake 3.2.1, `hadoop-aws` + the AWS SDK bundle) from Maven Central, checking each SHA-256 from
-  `spark/jars.lock`; `infra/minio/Dockerfile` **builds MinIO and `mc` from source** (official MinIO images can no longer
-  be pulled, ADR 0005): it clones the two pinned release tags from GitHub, asserts their commit ids and downloads the
-  Go modules from `proxy.golang.org` (~1–2 min). After the first build, restarts and clean starts need no internet.
-- Your user can run Docker: on Fedora either add it to the `docker` group
-  (`sudo usermod -aG docker $USER`, then log out and in) or prefix the commands with `sudo`.
-- Fedora / SELinux: the bind mount `./data` uses the shared label `:z` in `docker-compose.yml` (Docker relabels
-  the directory as `container_file_t` without a per-container MCS category, so several containers and parallel
-  stacks can read it; the private `:Z` would let only the last container that mounted it read it), so no manual
-  `chcon` is needed.
-- Free host ports on `127.0.0.1`: `5432` Postgres, `9092` Kafka, `8081` Schema Registry, `8083` Kafka Connect,
-  `4040` Spark UI, `9000` MinIO S3 API, `9001` MinIO console (or set `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`,
-  `SCHEMA_REGISTRY_HOST_PORT`, `CONNECT_HOST_PORT`, `SPARK_UI_HOST_PORT`, `MINIO_API_HOST_PORT`,
-  `MINIO_CONSOLE_HOST_PORT` in `.env`).
+**Prerequisites** (ADR 0006 section 10)
+
+| Item | Requirement |
+|---|---|
+| OS / CPU | Linux x86_64 (tested on Fedora; other platforms untested) |
+| Docker Engine | **≥ 25.0** (`healthcheck.start_interval`); tested with 29.10.1 (full stack) and 28.0.4 (CI) |
+| Docker Compose plugin | **≥ v2.24.1** (`docker compose version`); tested with v5.8.0 and 2.38.2 (CI) |
+| RAM | 8 GB host minimum (the stack peaks at ≈ 5.5 GiB while a gold run is active) |
+| Disk | **≥ 25 GB free** before the first build (images, build cache, volumes) |
+| Host tools | `bash`, GNU `make`, `git`, `curl`, `python3` ≥ 3.9 (stdlib only: `make env`, `make check`, `make status`, `make test`), coreutils. **Not** needed on the host: `jq`, `psql`, `mc`, Kafka tools, Python packages |
+| Docker service | starts at boot: `sudo systemctl enable --now docker` (after a reboot the stack then comes back by itself) |
+| Docker access | your user is in the `docker` group (`sudo usermod -aG docker $USER`, then log out and in) or prefix every command with `sudo` |
+| File permissions | clone with the default umask `022`: the containers run as non-root users and must read `data/` and `connect/` (a clone made under `umask 077` fails with `PermissionError`; fix: `chmod -R a+rX data connect`) |
+| SELinux (Fedora) | nothing to do: the bind mounts use the shared label `:z` |
+| Internet on the first build | Docker Hub, quay.io, Maven Central, packages.confluent.io, PyPI, GitHub, proxy.golang.org (the jars are SHA-256 checked, MinIO and `mc` are built from pinned source). Later starts need no internet |
+| Free host ports on `127.0.0.1` | 5432 Postgres, 9092 Kafka, 8081 Schema Registry, 8083 Kafka Connect, 4040 Spark UI, 9000 MinIO S3 API, 9001 MinIO console (or set `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `SCHEMA_REGISTRY_HOST_PORT`, `CONNECT_HOST_PORT`, `SPARK_UI_HOST_PORT`, `MINIO_API_HOST_PORT`, `MINIO_CONSOLE_HOST_PORT` in `.env`) |
+
+The project name is fixed (`mini-data-platform`): a second clone on the same host uses the **same** containers and
+volumes. To test a fresh clone next to an existing stack, stop the old one first (`make down`, or `make reset` to wipe it).
 
 **Steps**
 ```bash
 git clone <repo-url> mini-data-platform && cd mini-data-platform
-cp .env.example .env            # then edit .env: set your own POSTGRES_PASSWORD, MINIO_ROOT_PASSWORD, SPARK_S3_SECRET_KEY
-docker compose up -d --build    # or: make up
-docker compose ps -a            # every service "(healthy)"; connect-init and minio-init "Exited (0)"
+make env                 # creates .env (mode 600) with random passwords and MinIO access keys; prints key names only
+docker compose up -d     # builds the 5 project images on first use, then starts everything (or: make up)
+docker compose ps -a     # wait: every service "(healthy)", connect-init and minio-init "Exited (0)"
+make status              # one-screen overview; exit 0 = all OK (else the last line names what is not OK yet)
+make test                # optional, ~9-12 min: end-to-end smoke test, run after >= 5 min of streaming
 ```
-An existing `.env` from Tasks 1–4 must get the Task 5 lines from `.env.example` (`MINIO_ROOT_USER`,
-`MINIO_ROOT_PASSWORD`, `SPARK_S3_ACCESS_KEY`, `SPARK_S3_SECRET_KEY`; secrets ≥ 8 characters, the Spark key ≠ the root
-user); otherwise compose stops with `required variable SPARK_S3_ACCESS_KEY is missing a value`. Upgrading a Task 4
-stack: its Parquet volume is no longer used – `docker volume rm mini-data-platform_spark_data` (or `make reset`).
-Start order (enforced by healthchecks + `depends_on`): postgres → simulator; kafka → schema-registry → connect
-(healthy only after the AVRO converter is loaded) → connect-init (also waits for the simulator) registers the
-Debezium connector `shop-postgres-cdc`. The `consumer` starts as soon as kafka + schema-registry are healthy (in
-parallel with connect); it does not wait for the topics, its regex subscription picks them up when the connector's
-snapshot creates them (within ~15 s). The `spark` job also starts once kafka + schema-registry are healthy; it waits
-by itself until the three `shop.public.<table>-value` subjects exist (logging `WARNING waiting for schema registry
-subject …` every 30 s and staying healthy meanwhile), then starts its queries from `earliest`. Measured in the release test: connector `RUNNING` ~35 s after
-`down -v && up -d --build` on a warm build cache (the first build also downloads the images and 31 jars).
-Task 3 release: 6 services healthy, `connect-init` Exited (0) and the connector `RUNNING` 33 s after `down -v`; the consumer printed the
-snapshot of all 3 topics 38 s after `down -v`, with no manual step.
-Task 4 release: `up` returned after 29 s; all 7 long-running services (incl. `spark`) healthy at +29 s, `connect-init` Exited (0) / connector `RUNNING` at +33 s; Spark waited for the subjects, started its 5 queries and wrote the first change rows 42 s after `down -v` (warm build cache; the first build also pulls the ~1.9 GB Spark image).
-Task 5 adds: minio (healthy after a few seconds) → `minio-init` (creates the bucket `lake`, the policy `lake-rw` and the
-Spark user, then exits 0) → `spark` and `gold` (both wait for `minio-init` to complete). The `spark` job creates the
-empty bronze/silver Delta tables at start, then streams; the `gold` service runs its first batch right away (logged as
-`skipped` while silver does not exist yet), retries after ≤ 60 s and then every 5 min.
-Task 5 release (`down -v && up -d --build`, warm build cache, rebuilt spark image): `up` returned after 35 s; `minio-init`
-Exited (0) at +18 s, all 9 long-running services healthy at +37 s, `connect-init` Exited (0) / connector `RUNNING` at +36 s;
-first bronze + silver rows at +58 s; first gold run `skipped` at +22 s, first `gold run status=ok` with facts
-(`fact_orders:130`) at +99 s (times after `down -v` returned) – see the [Task 5 release report](docs/handovers/task-5-release.md).
-Compose refuses to start if `POSTGRES_USER`, `POSTGRES_PASSWORD`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`,
-`SPARK_S3_ACCESS_KEY` or `SPARK_S3_SECRET_KEY` is missing (`required variable ... is missing`).
+`make env` never overwrites an existing `.env`; it prints `make env: .env exists, kept unchanged` (plus a WARNING per
+key that still has the `.env.example` placeholder). To edit settings by hand instead: `cp .env.example .env` and set
+your own values (passwords ≥ 8 characters, `SPARK_S3_ACCESS_KEY` ≠ `MINIO_ROOT_USER`, alphanumerics recommended).
+Without `.env`, `docker compose up -d` stops before creating anything:
+`required variable POSTGRES_USER is missing a value: set POSTGRES_USER in .env - run make env`.
+
+What happens without any further command (start order enforced by healthchecks + `depends_on`): postgres → simulator
+(loads the seed: 60 customers, 40 products, 120 orders, then simulates) ; kafka → schema-registry → connect (healthy
+only after the AVRO converter is loaded) → connect-init registers the Debezium connector `shop-postgres-cdc` (snapshot,
+then streaming) and `cdc-watchdog` starts watching it; minio → minio-init (bucket `lake`, policy, Spark user) →
+`spark` (waits for the Schema Registry subjects, creates the bronze/silver Delta tables, streams) and `gold` (first run
+`skipped` until silver exists, retries after ≤ 60 s, then every 5 min); `consumer` prints the decoded events.
+
+**Expected timings**
+
+Measured in the Task 6 release (`docs/handovers/task-6-release.md`, AC3) on one host (Fedora, 31 GiB RAM, fast
+network). Times count from the `up` command.
+
+| Phase | Warm (`make clean-start`, images built) | Fresh clone, no project images (`docker compose up -d`) |
+|---|---|---|
+| Image build | – | 66 s for all 5 images without any build cache (`docker compose build --no-cache`), ≈ 600 MB downloaded; the pulls of the base images (≈ 10.5 GB on disk: Schema Registry 4.7 GB, Debezium Connect 2.2 GB, Spark 1.9 GB, Postgres, Kafka, Go, Python) come on top on a really new machine |
+| `up` → all services healthy, inits `Exited (0)` | +33 s | +35 s (`up` itself returned at +29 s) |
+| connector `RUNNING` | ≤ +33 s (`connect-init` exits 0 only after `RUNNING`) | +31 s |
+| first bronze + silver rows | +48 s | +51 s |
+| first `gold run status=ok` with facts | +94 s | +97 s |
+
+Disk after the first build: the 5 project images ≈ 5.3 GB (spark 2.4 GB, connect 2.2 GB; they share base layers with
+their base images), build cache several GB (`docker builder prune` frees it), volumes ≈ 60 MB real after 20 min (growth: see [Operations](#operations)).
+
+**Verify**: `make status` (read-only, ≈ 5–30 s; one line per service, connector and lake layer), then `make test`
+(smoke test: PASS/FAIL per check, exit 0 only if all pass). Unit tests need no running stack: `make unit-test`.
+
+**Stop / start / reset**
+
+| What | Command | Data |
+|---|---|---|
+| Stop | `make down` (`docker compose down`) | kept (named volumes) |
+| Start again | `docker compose up -d` (or `make up`, which also rebuilds changed images) | kept |
+| Wipe everything and start from the seed | `make clean-start` (`docker compose down -v && docker compose up -d --build`) | **all deleted** |
+| Wipe only | `make reset` (`docker compose down -v`) | **all deleted** |
+| Rebuild only the lake from Kafka | `make spark-reset` | lake tables + checkpoints deleted; bronze older than 7 days lost |
 
 **Check that it works**
 ```bash
@@ -84,7 +156,7 @@ docker compose logs simulator | grep -i loaded     # loaded 60 / 40 / 120 rows i
 make psql                                          # interactive psql inside the container
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SHOW wal_level"'   # logical
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT max(order_id) FROM orders"'  # grows over time
-docker compose logs connect-init | tail -3         # "HTTP 201 (created)" (later runs: "PUT skipped") ... "are RUNNING"
+docker compose logs connect-init | tail -4         # "HTTP 201 (created)" (later runs: "PUT skipped") ... "are RUNNING"
 make cdc-status                                    # connector + task RUNNING
 make topics                                        # shop.public.customers / products / orders, __debezium-heartbeat.shop, _connect-*, _schemas
 make subjects                                      # shop.public.<table>-key / -value (+ __debezium-heartbeat.shop-key / -value)
@@ -124,12 +196,16 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 
 | What | Command |
 |---|---|
+| List all make targets | `make` or `make help` |
+| Create `.env` with random secrets | `make env` (never overwrites) |
+| Health + freshness overview | `make status` (read-only; exit 0 = all OK) |
+| Static checks / all unit tests | `make check` / `make unit-test` (simulator incl. DB tests: `make simulator-test`) |
 | Start / rebuild | `make up` (`docker compose up -d --build`) |
 | Stop, keep data | `make down` (`docker compose down`) |
 | Stop and delete all data of this project | `make reset` (`docker compose down -v`) |
 | Clean-start test | `make clean-start` (`docker compose down -v && docker compose up -d --build`) |
 | Logs | `make logs` or `make logs SVC=simulator` |
-| Status / health | `make ps` |
+| Container state / health | `make ps` |
 | CDC connector status | `make cdc-status` (or from the host: `curl -s 'localhost:8083/connectors?expand=status'`) |
 | Restart a FAILED connector / task | `make cdc-restart` |
 | (Re-)register the connector | `make cdc-register` (idempotent `PUT /connectors/shop-postgres-cdc/config`) |
@@ -162,7 +238,7 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
   Exit 2 is not fixed by restarting: correct `.env` / the CSV, then `docker compose up -d --force-recreate simulator`.
 - Seed data reloaded unexpectedly / orders back to 120 → the container was created with `RESET_DATA=true`
   (see the warning above); recreate it without the variable.
-- Full runbook and the last clean-start test result: [docs/handovers/task-1-release.md](docs/handovers/task-1-release.md).
+- Full runbook: [Operations](#operations); release results: `docs/handovers/task-*-release.md`.
 - Data volumes: `pg_data` (Postgres), `kafka_data` (topics, Connect state, schemas), `minio_data` (the whole lake:
   Delta tables + Spark checkpoints), named `mini-data-platform_<name>`; they survive `down` and are removed only by
   `down -v`.
@@ -193,8 +269,10 @@ does): otherwise the tool inherits the broker's 512 MB heap setting inside the b
 
 **Restart strategy (F14).** Lost connections to Postgres / Kafka are retried automatically (Debezium every 10 s
 without limit; Connect retries converter errors for 5 min). If `make cdc-status` still shows `FAILED` after the
-cause is fixed (e.g. after `docker compose stop postgres` + `start`), run **`make cdc-restart`**: it restarts only
-the failed instances and exits 0 when connector + task are `RUNNING`. A non-retriable error (bad config,
+cause is fixed, run **`make cdc-restart`**: it restarts only the failed instances and exits 0 when connector + task
+are `RUNNING`. Since Task 6 the `cdc-watchdog` service does this automatically (every 15 s it checks the status; on
+`FAILED` it waits until Postgres accepts TCP, then restarts with backoff 15/30/60/120 s and gives up loudly after 6
+failed attempts), so `make cdc-restart` is the manual fallback. A non-retriable error (bad config,
 incompatible schema, invalidated slot) stays `FAILED` on purpose: read `docker compose logs connect`, fix, then
 `make cdc-restart`.
 
@@ -212,11 +290,13 @@ incompatible schema, invalidated slot) stays `FAILED` on purpose: read `docker c
   `docker compose up -d connect` (no data loss: Connect state is in the `_connect-*` topics).
 - Task `FAILED` after Postgres was **stopped** (not restarted) → while the container is gone its DNS name
   `postgres` does not resolve, Debezium's restart fails with `UnknownHostException: postgres` / `Couldn't obtain
-  encoding for database shop`, and Connect marks that non-retriable. Start Postgres, then `make cdc-restart`.
+  encoding for database shop`, and Connect marks that non-retriable. Start Postgres: `cdc-watchdog` restarts the
+  task within ≈ 20 s (`docker compose logs cdc-watchdog`); `make cdc-restart` if the watchdog gave up.
 - `docker compose stop postgres` takes 30 s and the next start logs `database system was not properly shut down;
   automatic recovery in progress` → Postgres waits for the Debezium walsender at shutdown and is SIGKILLed after
   `stop_grace_period`. Committed data is safe (WAL recovery), but for planned maintenance stop Connect first:
-  `docker compose stop connect && docker compose stop postgres` (clean stop in ~1 s), then start both.
+  `docker compose stop connect && docker compose stop postgres` (clean stop in ~1 s), then start both. `make down` /
+  `docker compose down` already stops in that order (since Task 6 `connect` depends on `postgres`).
 
 **`RESET_DATA` and Kafka.** Capture continues by itself after a simulator reset (publication `FOR ALL TABLES`).
 Old events stay in the topics, the `DROP` emits **no** `d` events, and the reload re-issues the same keys
@@ -326,7 +406,7 @@ Decisions: [ADR 0004](docs/adr/0004-task-4-spark-structured-streaming.md); outpu
 [spark/README.md](spark/README.md).
 
 **What runs.** One `spark` service: a PySpark 3.5.9 driver in `local[2]` mode (the course diagram's "Spark single
-node"), image `mini-data-platform-spark:task5` = official `spark:3.5.9-scala2.12-java17-python3-ubuntu` + 9 checksummed
+node"), image `mini-data-platform-spark:1.0.0` = official `spark:3.5.9-scala2.12-java17-python3-ubuntu` + 9 checksummed
 jars (`spark/jars.lock`). It reads the three CDC topics from `kafka:29092`, strips the 5-byte Confluent header, decodes
 each message with the writer schema of its id from Schema Registry, unwraps the Debezium envelope, casts and enriches the
 rows, and builds a 1-minute order-flow aggregate. Since Task 5 every output is a **Delta table in MinIO** (`s3a://lake`,
@@ -372,7 +452,8 @@ Needed after:
 - **Delivery.** Exactly once into bronze, silver and `gold/agg_order_flow_1m`: every Delta write of a micro-batch carries
   the query id + batch id (`txnAppId`/`txnVersion`), so a batch re-run after a hard kill (`kill -9`, OOM, power loss) is
   skipped by Delta instead of written twice – no `SELECT DISTINCT` needed any more. A graceful `docker compose stop spark`
-  drains the running batches (up to 60 s).
+  drains the running batches (drain budget 30 s; Docker SIGKILLs a hung drain at `stop_grace_period: 35s`, which is
+  data-safe for the same txn-id reason).
 - **`WARNING quarantine query=… count=<n> reasons=<code>=<n>`** → `n` messages could not become change rows (e.g.
   `magic_byte` = not Confluent AVRO, `avro_decode_error`, `cast_failed`, `unknown_schema_id`); the raw bytes and the
   reason are in `bronze/quarantine/<table>`, the job goes on. Find the cause with
@@ -610,6 +691,116 @@ arro3.core.Table
 ```
 (`s3://` is delta-rs' scheme for the same bucket; with another `MINIO_API_HOST_PORT` change the endpoint.)
 
+## Upgrading an existing stack
+
+Not needed for a fresh clone (see [Deploy from scratch](#deploy-from-scratch)).
+
+- **From Task 5 to Task 6 (release `1.0.0`):** `git pull`, then `docker compose up -d --build` (a rolling update: every
+  container is recreated once because the logging and limit settings changed; data stays). New: the `cdc-watchdog`
+  service, image tags `:1.0.0`. Compose keeps the anonymous volumes of a recreated container, so after this first
+  update run `docker compose up -d -V --no-deps kafka schema-registry connect` once: the old anonymous volumes are
+  detached (they become dangling; remove them with `docker volume rm <id>` if you like). A fresh `up` never creates
+  them any more. The old local images are no longer referenced and can be removed:
+  `docker image rm mini-data-platform-simulator:latest mini-data-platform-connect:latest mini-data-platform-consumer:latest mini-data-platform-spark:latest mini-data-platform-spark:task5`.
+  Rollback: check out the previous release and `docker compose up -d --build` (rebuilds the Task 5 images, e.g.
+  `mini-data-platform-spark:task5`, if you removed them; no data migration is involved).
+- **MinIO access keys still at the public defaults (security, do this once).** `make env` never touches an existing
+  `.env`. If yours still has `MINIO_ROOT_USER=admin` or `SPARK_S3_ACCESS_KEY=spark-lake` (from `.env.example`),
+  replace both by hand with random values: alphanumerics, ≥ 3 characters, different from each other. The pinned MinIO
+  release has CVE-2026-41145 / CVE-2026-40344 (writes with a known access key, no secret needed; see
+  [Known limitations](#known-limitations)). Simplest way:
+  ```bash
+  mv .env .env.old && make env    # new .env with random values; copy your own non-secret settings over from .env.old
+  make clean-start                # = docker compose down -v && docker compose up -d --build
+  ```
+  **The clean start deletes all data** (Postgres, Kafka, the whole lake); everything is rebuilt from the seed. It is
+  required: MinIO keeps the old root identity and the old Spark user in `minio_data`, so a plain `up -d` would leave
+  the public keys valid. Delete `.env.old` afterwards.
+- **From Task 4 to Task 5:** the Task 4 Parquet volume is no longer used (`docker volume rm mini-data-platform_spark_data`),
+  and an older `.env` needs the Task 5 keys `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `SPARK_S3_ACCESS_KEY`,
+  `SPARK_S3_SECRET_KEY` (otherwise compose stops with `required variable SPARK_S3_ACCESS_KEY is missing a value`).
+- **Any change of an output contract** (Delta columns, partitioning, window, watermark): `make spark-reset`. A change
+  that needs it bumps the major version of the image tag.
+
+## Operations
+
+**Where state lives.** `pg_data` (Postgres tables, WAL, replication slot `shop_cdc_slot`), `kafka_data` (CDC topics,
+`_connect-*` = connector config / source offsets / status, `_schemas`, consumer offsets), `minio_data` (bucket `lake`:
+every Delta table and every Spark checkpoint `_checkpoints/<query>`). Everything else is stateless or tmpfs.
+**Backup: none.** The volumes are not backed up; the seed CSVs in `data/` and a clean start rebuild everything.
+Retention: Kafka 7 days; Delta log 30 days, `VACUUM` 7 days (manual); Postgres WAL held for an inactive slot ≤ 1 GB;
+container logs ≤ 30 MB each (`json-file` 10 MB × 3); MinIO grows until maintenance.
+
+**Daily check.** `make status` prints, per service, state / health / restarts / OOM, the exit codes of both one-shots,
+connector + task state, the CDC heartbeat and the freshness of every lake layer (`OK flowing`, `OK idle`, `STALE`,
+`DOWN`, `UNKNOWN`). The last line is the summary, e.g. `status=DOWN not_ok=consumer`. `make status` exits 0 when all
+lines are OK and 2 otherwise (GNU make reports every failure as 2). For the exact code call the script:
+`COMPOSE="docker compose" BUCKET=lake python3 infra/status/status.py` → 0 = all OK, 1 = something `DOWN` or `STALE`,
+2 = only `UNKNOWN` (still starting). A quiet source (simulator stopped) is `OK idle`, not `STALE`. Logs:
+`make logs SVC=<service>`.
+
+**Failure modes** (symptom → check → fix; "auto" = no command needed)
+
+| Symptom | Check | Fix |
+|---|---|---|
+| Postgres restarted (`docker compose restart postgres`) | `make status` | auto: the simulator exits 1 and is restarted; Debezium reconnects |
+| Postgres was **stopped** and started again; connector task `FAILED` | `make cdc-status`; `docker compose logs cdc-watchdog` (`FAILED detected`, `waiting, postgres:5432 not reachable`, `restart attempt 1/6`, `recovered after 1 attempt(s)`) | auto: `cdc-watchdog` restarts the task ≤ 20 s after Postgres is healthy. Manual fallback: `make cdc-restart`. For planned maintenance stop Connect first: `docker compose stop connect && docker compose stop postgres` |
+| Watchdog logged `ERROR: watch: giving up after 6 attempts … error=<class>` | `make cdc-status`; `docker compose logs connect` (the real error: bad config, invalidated slot, wrong password) | fix the cause, then `make cdc-restart`; the watchdog re-arms by itself when the state changes |
+| Kafka and/or Schema Registry restarted | `make status` | auto: Connect, the consumer and Spark reconnect / restart once |
+| Connect restarted | `make cdc-status` | auto: the connector resumes from its stored offsets |
+| MinIO restarted | `make status`; `docker compose logs spark gold` | auto: Spark retries or restarts once and resumes from its checkpoints; one gold run may log `status=failed`, the next succeeds |
+| Spark killed (`docker compose kill spark`, `Exited (137)`) | `docker compose ps spark` | a kill counts as a manual stop: `docker compose start spark`. It resumes from the checkpoints, no loss, no duplicates (a crash inside the container restarts by itself) |
+| Gold run killed / `gold run status=failed` | `make gold-logs` | auto: the next run (≤ 5 min) rewrites all five tables; now: `make gold` |
+| `minio-init` `Exited (1)`/`(2)`; `spark` and `gold` do not start | `docker compose logs minio-init` | exit 2 names a variable: fix `.env`, `docker compose up -d`; exit 1 = MinIO not ready: `docker compose up -d` (idempotent) |
+| `connect-init` exited non-zero | `docker compose logs connect-init` | `make cdc-register` (idempotent) |
+| A service is `(unhealthy)` | `docker compose ps`; `docker compose logs <service>`; table below | Docker does **not** restart unhealthy containers: `docker compose restart <service>` after reading the log |
+| A service restarts in a loop | `docker inspect -f '{{.RestartCount}} {{.State.ExitCode}} {{.State.OOMKilled}}' $(docker compose ps -q <service>)` | exit 2 = configuration (`.env`); OOM = report with `docker stats --no-stream`; see the task runbooks below |
+| Docker daemon restarted / host rebooted | `make status` after ≈ 5 min | auto (needs `systemctl enable docker`): every `unless-stopped` service comes back; services retry until their dependencies are up; the one-shots do not re-run (their results persist); the watchdog heals the connector task (Task 6 release AC6: healthy ≤ 2.5 min after the restart). If a service is still found `Exited` and `make status` says it is `DOWN` (only possible if dockerd was aborted, see Known limitations): `docker compose up -d` (idempotent, starts only what is stopped; Spark resumes from the checkpoints, no loss) |
+| `required variable … is missing a value` | – | no `.env`: `make env` |
+| Disk full (`no space left on device`, Postgres/Kafka/MinIO errors) | `df -h /var/lib/docker`; `docker system df`; `docker compose exec -T kafka du -s /var/lib/kafka/data`; `docker compose exec -T postgres du -s /var/lib/postgresql/data`; `make lake-ls` | `make lake-optimize` (VACUUM frees superseded lake files); remove unused images (`docker image prune`); a stopped connector holds ≤ 1 GB of WAL |
+
+**Healthchecks: what they prove** (Docker uses health only to gate `depends_on` at start and to show it; it never
+restarts an unhealthy container, ADR 0006 Q4 a)
+
+| Service | Healthy means | Misses | What covers the gap |
+|---|---|---|---|
+| `postgres` | `pg_isready` over TCP | slow queries, full disk | simulator errors, `make status` |
+| `simulator` | heartbeat file touched ≤ 30 s ago by the main loop | wrong data | exit-and-restart on DB loss, `make status` activity |
+| `kafka` | broker answers an API-versions request | a full disk, an unwritable partition | client errors, `make status` |
+| `schema-registry` | `GET /subjects` answers | – | Spark / consumer wait and retry |
+| `connect` | worker REST answers **and** the AVRO converter is loaded | connector / task `FAILED` | `cdc-watchdog` (auto restart), `make status` connector line |
+| `cdc-watchdog` | its loop touched `/tmp/cdc-watchdog.alive` ≤ 60 s ago | a give-up (stays healthy on purpose) | its `ERROR` line, `make status` connector `DOWN` |
+| `consumer` | poll loop heartbeat ≤ 30 s | – | `make status` |
+| `minio` | `/minio/health/live` | a full disk | Spark / gold errors |
+| `spark` | every query reported progress ≤ 60 s ago (waiting for SR counts as healthy) | – (a dead query exits the driver → restart) | restart policy, `make status` freshness |
+| `gold` | a run finished `ok`/`skipped` within 2 intervals + 60 s | one failed run | next run, `make status` |
+| `connect-init`, `minio-init` | one-shots: exit code 0 | – | `make status` shows their exit codes |
+
+**Maintenance (manual, no schedule, Q8 a).** `make lake-optimize` stops `spark` + `gold`, compacts bronze and silver
+(`OPTIMIZE`), runs `VACUUM` (7-day retention) on every table and starts both again (≈ 1–3 min). Recommended cadence:
+**once a week** of uptime, or earlier when job starts / queries get slow (10-s micro-batches write ≈ 8 600 small files
+per table per day).
+
+**Measured disk growth** (Task 6 release AC11, 1 h, `normal` simulator mode; real usage via `du -s` / `mc du`, not
+`docker system df`, which shows Kafka's sparse preallocated index files as 1.8 GB while 3.6 MB are used):
+
+| Volume / item | Growth per hour | Per day | Per week | Bound |
+|---|---|---|---|---|
+| `minio_data` (lake) | ≈ 34–42 MiB, ≈ 4 000 objects | ≈ 0.8–1.0 GiB, ≈ 95 000 objects | ≈ 6–7 GiB | none until `make lake-optimize`. `VACUUM` deletes superseded files older than 7 days. The rate rises slowly because gold rewrites its tables every 5 min |
+| `kafka_data` | ≈ 2 MB | ≈ 50 MB | ≈ 350 MB | 7-day retention: levels off at ≈ 350 MB |
+| `pg_data` | ≈ 0.2 MB of table data; the WAL grows in 16 MB segment steps | ≈ 4 MB of data | ≈ 30 MB | WAL recycled at checkpoints; an inactive slot holds ≤ 1 GB |
+| container logs | spark ≈ 1 MB, consumer ≈ 0.8 MB, connect ≈ 0.7 MB, others less | – | – | 30 MB per container (reached after ≈ 1–2 days for spark) |
+
+So with the weekly `make lake-optimize` the lake stays at about 1–2 weeks of growth (≈ 7–14 GiB). Without it, plan for
+≈ 1 GiB per day of uptime. Check with
+`docker compose run --rm --no-deps -T --entrypoint mc-local minio-init du --depth 1 local/lake`.
+
+**Test and check commands.** `make check` (static, offline: compose config, the convention check
+`infra/compose_check.py`, shell and Python syntax, `.env` not tracked), `make unit-test` (simulator incl. the
+`advance_status` DB tests on a throwaway PostgreSQL, consumer, Spark; prints
+`unit-test: simulator=<rc> consumer=<rc> spark=<rc>`), `make test` (smoke test of the running stack). CI
+(`.github/workflows/ci.yml`) runs `make check` and the unit tests on every pull request to `main`, without secrets.
+
 ## Known limitations
 - **`RESET_DATA=true` breaks the lake's reconciliation with Postgres.** The simulator drops and re-seeds the three
   tables without emitting CDC deletes, and the identity keys restart (customers 1–60, products 1–40, orders from 1001).
@@ -623,10 +814,9 @@ arro3.core.Table
   docker compose down -v && docker compose up -d --build     # = make clean-start
   docker compose ps -a                                       # wait until every service is (healthy), *-init Exited (0)
   ```
-  Expected (spec N3; measured values in the Task 5 release report): all services healthy ≈ 1 min after `up` on a warm
-  build cache (the first build adds the image pulls, the jar downloads and the MinIO source build); first bronze rows
-  ≤ 5 min, silver = Postgres ≤ 7 min, first gold run with facts ≤ 12 min. No manual step. Measured at the Task 5
-  release: all healthy +37 s, first bronze/silver rows +58 s, first gold `status=ok` with facts +99 s after `down -v`.
+  Expected (spec N3): first bronze rows ≤ 5 min, silver = Postgres ≤ 7 min, first gold run with facts ≤ 12 min, no
+  manual step. Measured at the Task 6 release (`make clean-start`): all healthy +33 s, first bronze/silver rows +48 s,
+  first gold `status=ok` with facts +94 s (see [Expected timings](#deploy-from-scratch) for the first build).
 - **Gold lags silver** by up to one gold interval (`GOLD_INTERVAL_SEC`, default 5 min, plus the run time ≈ 20–60 s).
   `make gold` refreshes it on demand.
 - **`make spark-reset` loses bronze history older than Kafka's retention (7 days):** the stream rebuilds bronze from
@@ -635,9 +825,51 @@ arro3.core.Table
   Makefile targets respect it (`make gold`, `make lake-optimize`, `make spark-reset` stop the writers first). Do not
   write to the lake tables from ad-hoc Spark sessions while the jobs run.
 - **No automatic table maintenance** (small files, growing `_delta_log`): run `make lake-optimize` by hand.
-- **MinIO is archived upstream** (the community edition went source-only in Oct 2025, the repositories are read-only):
-  the pinned release gets no further security fixes. Accepted for a single-user demo (loopback-only ports, synthetic
-  data, scoped Spark key); the build needs GitHub and `proxy.golang.org`.
+- **MinIO is archived upstream and has known, unpatched CVEs.** The community edition went source-only in Oct 2025
+  and its repositories are read-only. **CVE-2026-41145 and CVE-2026-40344** (CVSS 8.8) affect every release from
+  `RELEASE.2023-05-18` to before `RELEASE.2026-04-11T03-20-12Z`, including our pinned `RELEASE.2025-10-15T17-29-55Z`.
+  Anyone who knows a valid **access key** can write objects into every bucket that key can write to, **without the
+  secret**, via the unsigned-trailer streaming `PutObject` / `PutObjectPart` / Snowball path. The fix exists only in
+  the commercial MinIO AIStor. Mitigation: random access keys from `make env` (never the `.env.example` defaults; see
+  [Upgrading](#upgrading-an-existing-stack)), loopback-only ports, synthetic data. Accepted residual risk (Head of Data,
+  Task 6 B1 = a): a local process or container that can read `.env` (mode 600), the container env or the `minio-init` log (it names the Spark access key, not the secret). The build needs
+  GitHub and `proxy.golang.org`.
+- **Unhealthy containers are not restarted automatically.** Docker only restarts containers that exit. A hung but
+  running service shows `(unhealthy)` in `docker compose ps` and in `make status`; restart it by hand (no autoheal
+  sidecar, no Docker socket mount – ADR 0006). The one known "hung but healthy" case, a `FAILED` connector task, is
+  healed by `cdc-watchdog`.
+- **The watchdog gives up** after 6 failed restart attempts while Postgres is reachable (a real, non-retriable error):
+  it logs one `ERROR … giving up` line and waits for a human (`make cdc-restart` after the fix). No alerting: nobody is
+  notified; check `make status`.
+- **Debezium connects as the Postgres superuser** (`FOR ALL TABLES` publication needs it; ADR 0002 D4). Accepted:
+  loopback-only, synthetic data.
+- **A container stopped by hand stays stopped** after a Docker daemon restart / reboot (`unless-stopped`), and the
+  one-shots `connect-init` / `minio-init` are not re-run then (their results persist in the volumes).
+- **Every container must stop within systemd's stop timeout for `docker.service`.** The Docker daemon restart was
+  tested with `sudo systemctl restart docker` (no real host reboot). In the first Task 6 release run, a restart while
+  Spark was still catching up left `spark` stopped. Cause (ADR 0006 release addendum
+  R1): on Fedora, systemd allows `docker.service` only 45 s to stop (`DefaultTimeoutStopSec=45s`) and then aborts
+  dockerd. Docker stops all containers in parallel, Kafka went away under a running Spark batch, and Spark's drain hung
+  past 45 s (its `stop_grace_period` was 60 s then). A container that is still running when dockerd is aborted is
+  stopped by the next dockerd as if by `docker stop`, so `unless-stopped` does not restart it. Fix (ADR 0006 R3): every
+  service's `stop_grace_period` is now ≤ 35 s (spark 35 s, gold 30 s), enforced by `make check`; a hung Spark drain is
+  SIGKILLed at 35 s, which is data-safe (txn ids). With the fix, two daemon restarts (one with a hung Spark drain,
+  SIGKILLed at 35 s; one with a graceful drain) stopped in 36 s and 30 s and every service came back by itself, with
+  bronze = Kafka and silver = Postgres afterwards (Task 6 release §8a). Recovery if a service is still found stopped
+  (e.g. on a host with a shorter stop timeout): `docker compose up -d` (idempotent, starts only what is stopped).
+  **Optional hardening, not required** (the repo alone keeps every stop under 45 s): give dockerd more stop time with a
+  systemd drop-in. It is a host change outside the repo and slows every host shutdown by up to 120 s:
+  ```bash
+  sudo mkdir -p /etc/systemd/system/docker.service.d
+  printf '[Service]\nTimeoutStopSec=120\n' | sudo tee /etc/systemd/system/docker.service.d/10-stop-timeout.conf
+  sudo systemctl daemon-reload
+  ```
+- **No backup** of the volumes; tested only on Linux x86_64; the Spark unit tests in CI build a ≈ 2 GB image without
+  cache.
+- **Empty `console-consumer-*` groups** may appear after `make test`; they hold no offsets and expire by themselves.
+- **Task 1 nit, unchanged on purpose:** when `advance_status` loses a race (the row's status changed between the pick and
+  the guarded `UPDATE`), `tick()` falls back to a new order instead of logging the event as skipped. The DB test
+  `simulator/tests/test_advance_status_db.py` pins this behaviour.
 
 ## How this project was built
 See [docs/team.md](docs/team.md) (roles, RACI), `docs/specs/` (specifications), `docs/adr/` (decisions),

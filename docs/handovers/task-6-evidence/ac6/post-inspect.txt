@@ -1,0 +1,12 @@
+/mini-data-platform-cdc-watchdog-1 running 0 false 2026-11-28T17:20:21.684352942Z 2026-11-28T17:19:30.32666027Z exit=0
+/mini-data-platform-connect-1 running 0 false 2026-11-28T17:20:21.784165254Z 2026-11-28T17:20:00.368756846Z exit=0
+/mini-data-platform-connect-init-1 exited 0 false 2026-11-28T16:59:50.290904308Z 2026-11-28T16:59:50.565667398Z exit=0
+/mini-data-platform-consumer-1 running 0 false 2026-11-28T17:20:21.610261298Z 2026-11-28T17:19:30.523144637Z exit=0
+/mini-data-platform-gold-1 running 0 false 2026-11-28T17:20:21.807898358Z 2026-11-28T17:19:30.347251015Z exit=0
+/mini-data-platform-kafka-1 running 0 false 2026-11-28T17:20:21.834224868Z 2026-11-28T17:19:31.215723317Z exit=0
+/mini-data-platform-minio-1 running 0 false 2026-11-28T17:20:21.46584005Z 2026-11-28T17:19:30.383164307Z exit=0
+/mini-data-platform-minio-init-1 exited 0 false 2026-11-28T17:08:12.586010529Z 2026-11-28T17:08:12.9216153Z exit=0
+/mini-data-platform-postgres-1 running 0 false 2026-11-28T17:20:21.858981714Z 2026-11-28T17:20:00.334328589Z exit=0
+/mini-data-platform-schema-registry-1 running 0 false 2026-11-28T17:20:21.75939255Z 2026-11-28T17:19:30.741825045Z exit=0
+/mini-data-platform-simulator-1 running 0 false 2026-11-28T17:20:21.397019738Z 2026-11-28T17:19:31.038127075Z exit=0
+/mini-data-platform-spark-1 exited 0 false 2026-11-28T17:18:55.676396331Z 2026-11-28T17:20:20.37308984Z exit=1

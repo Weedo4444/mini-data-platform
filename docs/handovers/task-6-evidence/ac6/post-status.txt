@@ -1,0 +1,25 @@
+kafka                        OK            running healthy restarts=0 oom=false
+minio                        OK            running healthy restarts=0 oom=false
+schema-registry              OK            running healthy restarts=0 oom=false
+minio-init                   OK            exit 0
+spark                        DOWN          exited restarts=0 oom=false
+postgres                     OK            running healthy restarts=0 oom=false
+connect                      OK            running healthy restarts=0 oom=false
+simulator                    OK            running healthy activity=active restarts=0 oom=false
+connect-init                 OK            exit 0
+gold                         OK            running healthy restarts=0 oom=false
+cdc-watchdog                 OK            running healthy restarts=0 oom=false
+consumer                     OK            running healthy restarts=0 oom=false
+connector shop-postgres-cdc  OK            connector=RUNNING task0=RUNNING
+cdc heartbeat                OK            age=7s last=2026-11-28T17:25:10Z offset=162
+bronze/customers             DOWN          (spark not running) delta_version=58 commit_age=427s
+silver/customers             DOWN          (spark not running) delta_version=58 commit_age=425s
+bronze/products              DOWN          (spark not running) delta_version=54 commit_age=349s
+silver/products              DOWN          (spark not running) delta_version=53 commit_age=351s
+bronze/orders                DOWN          (spark not running) delta_version=130 commit_age=355s
+silver/orders                DOWN          (spark not running) delta_version=130 commit_age=351s
+gold/agg_order_flow_1m       DOWN          (spark not running)
+gold (batch)                 OK            age=275s last_write=2026-11-28T17:20:43Z threshold=660s last=ok fact_orders=426
+status=DOWN not_ok=spark,bronze/customers,silver/customers,bronze/products,silver/products,bronze/orders,silver/orders,gold/agg_order_flow_1m checked_at=2026-11-28T17:25:18Z
+make: *** [Makefile:56: status] Error 1
+rc=2

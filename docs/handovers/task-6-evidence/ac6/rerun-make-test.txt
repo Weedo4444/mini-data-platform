@@ -1,0 +1,53 @@
+COMPOSE="docker compose" BUCKET="lake" bash infra/smoke_test.sh
+---- preflight: waiting up to 300s for shop-postgres-cdc RUNNING and the CDC topics
+---- preflight ok
+---- fixture: AC9 statements (insert -> update -> delete, self-cleaning)
+---- T0=1795898373000 (events from this run must have source.ts_ms >= T0)
+---- streaming for 14008s (>= 300s)
+---- checks
+PASS AC2 max_replication_slots|10 max_wal_senders|10 wal_level|logical 
+PASS AC3 connectors=["shop-postgres-cdc"] states=["state":"RUNNING" "state":"RUNNING" ] converters=AvroConverter slots=[shop_cdc_slot|pgoutput|t ]
+PASS AC4 topics: __consumer_offsets __debezium-heartbeat.shop _connect-configs _connect-offsets _connect-status _schemas shop.public.customers shop.public.orders shop.public.products 
+PASS AC5 subjects=["__debezium-heartbeat.shop-key","__debezium-heartbeat.shop-value","shop.public.customers-key","shop.public.customers-value","shop.public.orders-key","shop.public.orders-value","shop.public.products-key","shop.public.products-value"] config={"compatibilityLevel":"BACKWARD"}
+PASS AC6 bytes: customers:0 products:0 orders:0 | "name":"unit_price","type":"string" "name":"weight_kg","type":"string" "name":"stock_qty","type":"int" "name":"is_available","type":"boolean" "name":"created_ts","type":{"type":"string" 
+PASS AC7 orders: {'c': 1538, 'd': 210, 'r': 122, 'u': 4144} before_null_on_u_d=0 d_not_cancelled=0 | since T0: c=10 u=25 latency_p95_ms=483
+PASS AC8 customers: {'c': 3, 'd': 3, 'r': 60, 'u': 407} before_null_on_u_d=0 d_not_cancelled=0 u_since_T0=4 | products: {'c': 3, 'd': 3, 'r': 40, 'u': 414} before_null_on_u_d=0 d_not_cancelled=0 u_since_T0=6
+PASS AC9 since T0: customers ops=cud products ops=cud unit_price 1.23->2.34 counts=60|40
+PASS AC10 order_id=1102 before_cols=11 status SHIPPED->DELIVERED differing=status,updated_ts
+PASS AC22 customers:  3 "op":"c"  3 "op":"d"  415 "op":"u" | since T0: c=1 u=12 d=1 | sample: {"customer_id":46}	{"before":{"shop.public.customers.Value":{"customer_id":46,"first_name":"Alessandro","last_name":"Conti","email":"alessandro.conti@example.co...
+PASS AC22 products:  3 "op":"c"  3 "op":"d"  418 "op":"u" | since T0: c=1 u=10 d=1 | sample: {"product_id":7}	{"before":{"shop.public.products.Value":{"product_id":7,"sku":"SKU-1007","product_name":"Portable SSD 1TB","category":"Electronics","unit_price...
+PASS AC22 orders:  1577 "op":"c"  217 "op":"d"  4243 "op":"u" | since T0: c=49 u=124 d=10 | sample: {"order_id":1102}	{"before":{"shop.public.orders.Value":{"order_id":1102,"customer_id":9,"product_id":23,"quantity":2,"unit_price":"14.90","total_amount":"29.80...
+PASS AC11 latency_p95_ms=483 (<= 5000) over 183 orders events since T0
+PASS LIVE newest order_id=2771 in Postgres has its c event in shop.public.orders
+---- Task 3 checks (Python consumer)
+PASS T3-AC2 LeaderId=1 CurrentVoters=[1] HighWatermark=16154 zookeeper_services=0
+PASS T3-AC3 listeners=INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093 advertised=INTERNAL://kafka:29092,EXTERNAL://localhost:9092 host_port=127.0.0.1:9092
+PASS T3-AC4 partitions=1 rf=1 delete 7d: shop.public.customers:ok shop.public.orders:ok shop.public.products:ok; __consumer_offsets rf=1
+PASS T3-AC5 6 CDC subjects, config={"compatibilityLevel":"BACKWARD"} orders-value versions=[1] incompatible schema -> {"is_compatible":false}
+PASS T3-AC6 service (healthy) printed: shop.public.customers:131 shop.public.orders:1765 shop.public.products:139 | ERROR/Traceback lines: 0
+PASS T3-AC7 rc=0 gaps=0 dups=0 shop.public.customers:first=0,last=487,end=488 shop.public.orders:first=0,last=6169,end=6167 shop.public.products:first=0,last=465,end=466 | adhoc_groups=0 | summary consumed=7124 printed=7124 errors=0 tombstones=0 key_warnings=0 per_topic=shop.public.customers:488,shop.public.orders:6170,shop.public.products:466
+PASS T3-AC8 r/c/u/d > 0, all counters 0 | shop.public.customers n=488 first=0 last=487 gaps=0 dups=0 {'c': 3, 'd': 3, 'r': 60, 'u': 422} invariant_violations=0 union_wrapped=0 bad_decimals=0 bad_keys=0 | shop.public.orders n=6170 first=0 last=6169 gaps=0 dups=0 {'c': 1582, 'd': 218, 'r': 122, 'u': 4248} invariant_violations=0 union_wrapped=0 bad_decimals=0 bad_keys=0 | shop.public.products n=466 first=0 last=465 gaps=0 dups=0 {'c': 3, 'd': 3, 'r': 40, 'u': 420} invariant_violations=0 union_wrapped=0 bad_decimals=0 bad_keys=0
+PASS T3-AC11 latency_p95_ms=643 (<= 5000) over 82 orders events in 90s; group t3-latency-107427-28240 deleted
+---- Task 4 checks (Spark Structured Streaming)
+PASS T4-AC3 spark (healthy) since 2026-11-28T20:37:56.863489161Z progress lines: changes_customers:20 changes_orders:39 changes_products:20 order_flow_1m:40 order_flow_1m_console:40 | ERROR/Traceback/StreamingQueryException: 0
+PASS T4-AC4 0 gaps, 0 duplicates, 0 quarantined: customers:n=494,offsets=0..493,end=490,quarantine=0 products:n=474,offsets=0..473,end=471,quarantine=0 orders:n=6309,offsets=0..6308,end=6261,quarantine=0
+PASS T4-AC5 op counts = consumer reference, cdc_is_snapshot only on r | customers: c=3 d=3 r=60 u=422 | products: c=3 d=3 r=40 u=420 | orders: c=1582 d=218 r=122 u=4248
+PASS T4-AC6 orders: decimal(10,2) decimal(10,2) timestamp timestamp int boolean timestamp | products: decimal(10,3) timestamp | NOT NULL violations 0/0 | current-state city IS NULL: spark=0 pg=0..0 | change rows city null=3 empty=0
+PASS T4-AC8 transitions: NEW->CANCELLED=215(min 0.996428) NEW->PAID=1414(min 0.995847) PAID->CANCELLED=122(min 1.000056) PAID->SHIPPED=1299(min 0.999845) SHIPPED->DELIVERED=1308(min 0.998161) | is_amount_ok=false: 0 | purge not CANCELLED: 0
+PASS T4-AC10 p95 commit -> change row = 9868 ms (<= 30000) over 361 orders events since T0
+---- Task 5 checks (MinIO + Delta lake)
+PASS T5-AC1 minio-init=exited//0 minio=running/healthy/0 | images :latest/bitnami=0, minio image=mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z | minio version RELEASE.2025-10-15T17-29-55Z (commit-id=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a) | mc version RELEASE.2025-08-13T08-35-41Z (commit-id=7394ce0dd2a80935aded936b09fa12cbb3cb8096) | init: minio-init ok bucket=lake spark_user=<masked> policy=lake-rw | buckets: lake/ 
+---- Task 5 quiet window: stopping the simulator for 60s (it is started again afterwards)
+---- Task 5: one gold run (gold service stopped around a one-shot run)
+PASS T5-AC4 top: _checkpoints/ bronze/ gold/ silver/ | 12 Delta tables with _delta_log | checkpoints: changes_customers changes_orders changes_products order_flow_1m order_flow_1m_console 
+---- Task 5 quiet window over: simulator and gold service started again
+PASS T5-AC7 bronze = Kafka exactly (0 gaps, 0 duplicates): customers:n=497,offsets=0..496,end=497,quarantine=0 products:n=476,offsets=0..475,end=476,quarantine=0 orders:n=6347,offsets=0..6346,end=6347,quarantine=0
+PASS T5-AC9 silver = PG | o: 1519 1519 2982726 124628.37 2724916704113245931 | os: CANCELLED=118 DELIVERED=1394 NEW=5 PAID=1 SHIPPED=1 | c: 60 60 1830 0 | p: 40 40 820 | purged orders left in silver: 0
+PASS T5-AC11 gold one-shot rc=0 in 24s | dim_customer=61 (silver 60 + 1) dim_product=41 (silver 40 + 1) | dim_date: 1461 20240101 20271231 | orphans=0 unknown-member facts=0 | fact=1745 = orders created=1745
+PASS T5-AC12 agg = fact: orders=1745 cancelled=344 revenue=115471.86 = PG non-cancelled sum | not purged=1519 = PG orders, purged=226 | rate decimal(5,4) | newest day: 20261128 1625 335 0.2062 109292.27
+PASS T3-AC20 schema-registry peak 345MiB = 44.9% (< 90%) | consumer peak 24.0MiB (< 200), mem_limit=256MiB | OOMKilled=0 | 142 samples
+PASS T4-AC17 spark peak 1511MiB = 73.8% of mem_limit 2048MiB (< 90%) | stack peak 4408MiB over 10 services (<= 6144) | OOMKilled=0
+PASS T5-AC21 spark 1511MiB=73.8% | minio 424MiB=55.2% | gold 854MiB=55.6% (< 90% each) | stack simultaneous max 4176MiB, with a gold run active 4176MiB (<= 6144) over 16 gold-active of 143 samples = 3 distinct gold runs (>= 3) | OOMKilled=0
+PASS T5-AC22  root_secret: logs=0 git_files=0; spark_secret: logs=0 git_files=0; @example.com=0 | surnames: Bakker=0 Becker=0 Bernard=0 Bianchi=0 Cerny=0 (spark gold minio minio-init logs)
+
+SMOKE TEST: ALL PASS

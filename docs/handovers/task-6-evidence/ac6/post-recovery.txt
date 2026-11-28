@@ -1,0 +1,6 @@
+2026-11-28T17:25:26Z MANUAL RECOVERY: docker compose start spark (T0+357s)
+ Container mini-data-platform-spark-1 Started 
+spark healthy +6s
+2026-11-28T17:25:40.367Z INFO queries started: changes_customers,changes_products,changes_orders,order_flow_1m,order_flow_1m_console
+status rc=0
+status=OK not_ok= checked_at=2026-11-28T17:26:06Z

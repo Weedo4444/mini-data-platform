@@ -7,6 +7,7 @@
 #   register  wait for Connect, create-or-update the connector (idempotent PUT), then do `restart`
 #   restart   restart FAILED connector/task instances only, then wait until connector + task are RUNNING
 #   status    print the connector status; exit 0 only if connector + all tasks are RUNNING
+#   watch     long-running watchdog (service `cdc-watchdog`, ADR 0006 section 2): restarts FAILED instances only
 #
 # Environment (no secrets – the DB credentials stay ${env:...} placeholders resolved by the Connect worker):
 #   CONNECT_URL               default http://connect:8083 (in-network, so it also works for a second compose project)
@@ -14,6 +15,11 @@
 #   CONNECTOR_CONFIG          default <dir of this script>/shop-postgres-cdc.json (flat config map)
 #   CDC_WAIT_SEC              default 300 – how long `register` keeps retrying the PUT
 #   CDC_RUNNING_TIMEOUT_SEC   default 120 – how long `restart` waits for RUNNING
+#   watch only:
+#   WATCHDOG_INTERVAL_SEC     default 15  – poll interval
+#   WATCHDOG_MAX_ATTEMPTS     default 6   – failed restart attempts per episode before giving up
+#   WATCHDOG_BACKOFF_MAX_SEC  default 120 – cap of the backoff 15, 30, 60, 120, ... s between attempts
+#   WATCHDOG_DB_ADDR          default: database.hostname:database.port of CONNECTOR_CONFIG – the TCP gate (tests)
 set -eu
 
 CONNECT_URL="${CONNECT_URL:-http://connect:8083}"
@@ -28,7 +34,7 @@ log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) cdc-ctl: $*"; }
 # callers treat like any other non-2xx answer (retry), because Connect is often "up" before its herder is ready.
 # Bounded per-request time: a hung TCP connection must not eat the whole retry budget.
 http() {
-    _out=$(curl -sS --connect-timeout 5 --max-time 60 -w '\n%{http_code}' "$@" 2>&1) || true
+    _out=$(curl -sS --connect-timeout 5 --max-time "${HTTP_MAX_TIME:-60}" -w '\n%{http_code}' "$@" 2>&1) || true
     HTTP_CODE=$(printf '%s\n' "$_out" | tail -n 1)
     HTTP_BODY=$(printf '%s\n' "$_out" | sed '$d')
     case "$HTTP_CODE" in
@@ -179,12 +185,162 @@ cmd_status() {
     return 1
 }
 
+# ---- watch: the connector watchdog (ADR 0006 section 2, spec F4) ------------------------------------------------
+# Why it exists: after a Postgres outage the Debezium task stays FAILED forever although the database is back
+# (probe W2), and Connect itself stays healthy. The watchdog restarts FAILED instances only (`onlyFailed`), never a
+# RUNNING one. Every attempt is gated on a TCP check of the connector's database, so an outage of any length spends
+# no attempts and heals by itself; N failed attempts with the database reachable mean a real error (bad config,
+# invalidated slot, wrong password), which is surfaced with ONE ERROR line instead of restarting forever.
+# Privacy: only states, HTTP codes and the exception CLASS leave this function; never the trace text or message.
+
+WATCH_ALIVE=/tmp/cdc-watchdog.alive
+
+# Interruptible sleep: PID-1 `sh` ignores SIGTERM while a foreground `sleep` runs (probe W4).
+watch_sleep() { sleep "$1" & wait $! || true; }
+
+# Sets W_CODE, W_CONN (connector state), W_TASKS (space-separated task states), W_BODY. States only: the first
+# "state" field of the status JSON is the connector's, the others are the tasks' (same parsing as check_running).
+watch_read() {
+    http "$CONNECT_URL/connectors/$CONNECTOR_NAME/status"
+    W_CODE="$HTTP_CODE"; W_BODY="$HTTP_BODY"; W_CONN=""; W_TASKS=""
+    is_2xx "$W_CODE" || return 0
+    _st=$(printf '%s' "$W_BODY" | sed 's/"state"[[:space:]]*:[[:space:]]*"/"state":"/g' \
+        | grep -o '"state":"[A-Z_]*"' | sed 's/"state":"\([A-Z_]*\)"/\1/' || true)
+    W_CONN=$(printf '%s\n' "$_st" | sed -n 1p)
+    W_TASKS=$(printf '%s\n' "$_st" | sed 1d | tr '\n' ' ' | sed 's/ *$//')
+}
+
+# One word per observed situation; a change of it is the only thing that is logged while nothing is done.
+watch_state() {
+    case "$W_CODE" in
+        000) echo "unreachable"; return ;;
+        404) echo "not-registered"; return ;;
+    esac
+    is_2xx "$W_CODE" || { echo "http-$W_CODE"; return; }
+    case " $W_CONN $W_TASKS " in
+        *" FAILED "*) echo "FAILED"; return ;;
+    esac
+    echo "connector=$W_CONN tasks=${W_TASKS:-none}"
+}
+
+watch_all_running() {
+    [ "$W_CONN" = RUNNING ] && [ -n "$W_TASKS" ] && [ -z "$(printf '%s\n' $W_TASKS | grep -v '^RUNNING$' || true)" ]
+}
+
+# The exception class only: the start of the first "trace" up to the first ':' (e.g. io.debezium.DebeziumException).
+watch_error_class() {
+    _c=$(printf '%s' "$W_BODY" | sed 's/"trace"[[:space:]]*:[[:space:]]*"/"trace":"/g' \
+        | grep -o '"trace":"[A-Za-z0-9_.$]*' | sed -n '1s/"trace":"//p')
+    echo "${_c:-unknown}"
+}
+
+watch_backoff() {  # $1 = number of failed attempts so far (>= 1)
+    _b=15; _i=1
+    while [ "$_i" -lt "$1" ]; do _b=$(( _b * 2 )); _i=$(( _i + 1 )); [ "$_b" -ge "$WATCHDOG_BACKOFF_MAX_SEC" ] && break; done
+    [ "$_b" -gt "$WATCHDOG_BACKOFF_MAX_SEC" ] && _b="$WATCHDOG_BACKOFF_MAX_SEC"
+    echo "$_b"
+}
+
+cmd_watch() {
+    WATCHDOG_INTERVAL_SEC="${WATCHDOG_INTERVAL_SEC:-15}"
+    WATCHDOG_MAX_ATTEMPTS="${WATCHDOG_MAX_ATTEMPTS:-6}"
+    WATCHDOG_BACKOFF_MAX_SEC="${WATCHDOG_BACKOFF_MAX_SEC:-120}"
+    if [ -n "${WATCHDOG_DB_ADDR:-}" ]; then
+        db_host="${WATCHDOG_DB_ADDR%:*}"; db_port="${WATCHDOG_DB_ADDR##*:}"
+    elif [ -r "$CONNECTOR_CONFIG" ]; then
+        db_host=$(sed -n 's/.*"database\.hostname"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONNECTOR_CONFIG" | head -n 1)
+        db_port=$(sed -n 's/.*"database\.port"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONNECTOR_CONFIG" | head -n 1)
+    else
+        db_host=""; db_port=""
+    fi
+    if [ -z "$db_host" ] || [ -z "$db_port" ] || [ "$db_host" = "$db_port" ]; then
+        log "ERROR: watch: no database address (connector config $CONNECTOR_CONFIG unreadable or without database.hostname/port, WATCHDOG_DB_ADDR unset)"
+        exit 2
+    fi
+
+    # A REST call must end well inside stop_grace_period (10 s): the TERM trap only runs once curl returns.
+    HTTP_MAX_TIME=8
+    trap 'exit 0' TERM INT
+    log "watch: started connector=$CONNECTOR_NAME interval=${WATCHDOG_INTERVAL_SEC}s max_attempts=$WATCHDOG_MAX_ATTEMPTS backoff_max=${WATCHDOG_BACKOFF_MAX_SEC}s db=$db_host:$db_port"
+
+    last=""          # last logged state word
+    attempts=0       # failed restart attempts in the current FAILED episode
+    gave_up=0
+    next_at=0        # epoch second before which no new attempt is made (backoff)
+    waiting=0        # "not reachable" already logged for this gate-closed period
+    while :; do
+        touch "$WATCH_ALIVE"
+        watch_read
+        state=$(watch_state)
+
+        if [ "$state" != FAILED ]; then
+            if [ "$state" != "$last" ]; then
+                log "watch: state $state"
+            fi
+            # Any non-FAILED state ends the episode; after a give-up that re-arms the watchdog.
+            if [ "$gave_up" = 1 ]; then log "watch: re-armed (state $state)"; fi
+            attempts=0; gave_up=0; next_at=0; waiting=0
+            last="$state"
+            watch_sleep "$WATCHDOG_INTERVAL_SEC"
+            continue
+        fi
+
+        if [ "$last" != FAILED ]; then
+            log "watch: FAILED detected connector=$W_CONN tasks=$W_TASKS"
+            last=FAILED
+        fi
+        if [ "$gave_up" = 1 ] || [ "$(date +%s)" -lt "$next_at" ]; then
+            watch_sleep "$WATCHDOG_INTERVAL_SEC"
+            continue
+        fi
+        # Gate (O3): an attempt while the database is down fails at once and would only burn the budget.
+        if ! nc -z -w 2 "$db_host" "$db_port" >/dev/null 2>&1; then
+            [ "$waiting" = 1 ] || log "watch: waiting, $db_host:$db_port not reachable (no attempt spent)"
+            waiting=1
+            watch_sleep "$WATCHDOG_INTERVAL_SEC"
+            continue
+        fi
+        waiting=0
+
+        k=$(( attempts + 1 ))
+        backoff=$(watch_backoff "$k")
+        http -X POST "$CONNECT_URL/connectors/$CONNECTOR_NAME/restart?includeTasks=true&onlyFailed=true"
+        log "watch: restart attempt $k/$WATCHDOG_MAX_ATTEMPTS (onlyFailed) HTTP $HTTP_CODE"
+        window=$backoff; [ "$window" -gt 60 ] && window=60
+        until_ts=$(( $(date +%s) + window ))
+        recovered=0
+        while :; do
+            watch_sleep 3
+            touch "$WATCH_ALIVE"
+            watch_read
+            if watch_all_running; then recovered=1; break; fi
+            [ "$(date +%s)" -ge "$until_ts" ] && break
+        done
+        if [ "$recovered" = 1 ]; then
+            log "watch: recovered after $k attempt(s)"
+            attempts=0; next_at=0
+            last=$(watch_state)
+            watch_sleep "$WATCHDOG_INTERVAL_SEC"
+            continue
+        fi
+        attempts=$k
+        if [ "$attempts" -ge "$WATCHDOG_MAX_ATTEMPTS" ]; then
+            log "ERROR: watch: giving up after $attempts attempts connector=$CONNECTOR_NAME connector_state=${W_CONN:-?} task0=$(printf '%s' "$W_TASKS" | cut -d' ' -f1) error=$(watch_error_class); no further restarts until the state changes"
+            gave_up=1
+        else
+            next_at=$(( $(date +%s) - window + backoff ))
+        fi
+        watch_sleep "$WATCHDOG_INTERVAL_SEC"
+    done
+}
+
 case "${1:-}" in
     register) cmd_register ;;
     restart)  cmd_restart ;;
     status)   cmd_status ;;
+    watch)    cmd_watch ;;
     *)
-        echo "usage: $0 register|restart|status" >&2
+        echo "usage: $0 register|restart|status|watch" >&2
         exit 2
         ;;
 esac

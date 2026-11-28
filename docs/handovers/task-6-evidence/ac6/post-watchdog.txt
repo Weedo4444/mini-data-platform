@@ -1,0 +1,6 @@
+2026-11-28T17:18:55Z cdc-ctl: watch: started connector=shop-postgres-cdc interval=15s max_attempts=6 backoff_max=120s db=postgres:5432
+2026-11-28T17:18:58Z cdc-ctl: watch: state unreachable
+2026-11-28T17:19:13Z cdc-ctl: watch: state connector=RUNNING tasks=RUNNING
+2026-11-28T17:20:21Z cdc-ctl: watch: started connector=shop-postgres-cdc interval=15s max_attempts=6 backoff_max=120s db=postgres:5432
+2026-11-28T17:20:24Z cdc-ctl: watch: state unreachable
+2026-11-28T17:20:39Z cdc-ctl: watch: state connector=RUNNING tasks=RUNNING

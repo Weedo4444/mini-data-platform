@@ -1,0 +1,21 @@
+Nov 28 18:18:24 <host> systemd[1]: Stopping docker.service - Docker Application Container Engine...
+Nov 28 18:18:24 <host> dockerd[1342]: time="2026-11-28T18:18:24.014331115+01:00" level=info msg="Processing signal 'terminated'"
+Nov 28 18:18:54 <host> dockerd[1342]: time="2026-11-28T18:18:54.351345854+01:00" level=info msg="Daemon shutdown complete"
+Nov 28 18:18:54 <host> systemd[1]: docker.service: Deactivated successfully.
+Nov 28 18:18:54 <host> systemd[1]: Stopped docker.service - Docker Application Container Engine.
+Nov 28 18:18:54 <host> systemd[1]: docker.service: Consumed 7min 52.818s CPU time over 17h 40min 54.332s wall clock time, 653.2M memory peak.
+Nov 28 18:18:54 <host> systemd[1]: Starting docker.service - Docker Application Container Engine...
+Nov 28 18:18:57 <host> dockerd[3050619]: time="2026-11-28T18:18:57.680707045+01:00" level=info msg="Daemon has completed initialization"
+Nov 28 18:18:57 <host> systemd[1]: Started docker.service - Docker Application Container Engine.
+Nov 28 18:19:30 <host> systemd[1]: Stopping docker.service - Docker Application Container Engine...
+Nov 28 18:19:30 <host> dockerd[3050619]: time="2026-11-28T18:19:30.309844662+01:00" level=info msg="Processing signal 'terminated'"
+Nov 28 18:20:15 <host> systemd[1]: docker.service: State 'stop-sigterm' timed out. Aborting.
+Nov 28 18:20:15 <host> systemd[1]: docker.service: Killing process 3050619 (dockerd) with signal SIGABRT.
+Nov 28 18:20:15 <host> dockerd[3050619]: SIGABRT: abort
+Nov 28 18:20:15 <host> systemd[1]: docker.service: Main process exited, code=exited, status=2/INVALIDARGUMENT
+Nov 28 18:20:15 <host> systemd[1]: docker.service: Failed with result 'timeout'.
+Nov 28 18:20:15 <host> systemd[1]: Stopped docker.service - Docker Application Container Engine.
+Nov 28 18:20:15 <host> systemd[1]: docker.service: Consumed 1.842s CPU time over 1min 21.001s wall clock time, 64.5M memory peak.
+Nov 28 18:20:15 <host> systemd[1]: Starting docker.service - Docker Application Container Engine...
+Nov 28 18:20:23 <host> dockerd[3056641]: time="2026-11-28T18:20:23.186213844+01:00" level=info msg="Daemon has completed initialization"
+Nov 28 18:20:23 <host> systemd[1]: Started docker.service - Docker Application Container Engine.
