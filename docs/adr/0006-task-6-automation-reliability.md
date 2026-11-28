@@ -20,6 +20,16 @@ Names and paths (`cdc-watchdog`, `make simulator-test`, `infra/make_env.py`, pre
 §1–§12. The Head of Data approved the Design (spec, `## Data model`, this ADR) on 2026-11-28. Build may start with step
 0 = B0 capture (§12). One non-blocking note was added (§14 N-A6).
 
+## Build addendum (2026-11-28) – rulings on three Build findings
+
+The verdict stays **APPROVED**. All checks below were read-only (`docker image inspect`, file reads).
+
+| # | Finding | Ruling |
+|---|---|---|
+| A1 | **Image IDs changed after the rename** (spark `840faf647b94` → `24c2c4a1a437`; minio also got a new ID). The cause is that compose writes `com.docker.compose.service` into the image config, so services sharing one tag (spark/gold, minio/minio-init) produce a new config digest | **Confirmed; O6's "same image ID" was wrong.** I checked that `mini-data-platform-spark:task5` (label `service=gold`) and `:1.0.0` (label `service=spark`) have different IDs but an **identical `RootFS.Layers` list**. The `:1.0.0` and `:latest` tags of simulator and consumer share their layers too. I cannot re-check minio's layers because its old ID is no longer on the host; the devops-engineer's check stands. **Rule: F13 / AC15 evidence compares content (the `RootFS.Layers` digests, or the code/conf/jar sha256 as in `infra/fingerprint.sh` C7) and never image IDs or tags.** `infra/fingerprint.sh` complies: it prints image names to stdout only as run metadata (line 338), and none of the B0 evidence files contains an image ID or tag |
+| A2 | `kafka_probe.py` sets `group.id=mdp-status-probe-assign-only` (librdkafka requires one) | **Accepted.** It uses `assign()` only, never `subscribe`, and never commits, so there is no JoinGroup and no OffsetCommit and the broker stores nothing. `make groups` lists only `shop-cdc-printer`. This meets §3's real requirement ("no consumer group is created"); a client-side `group.id` string is not a group. The distinctive name makes it easy to spot if a later change ever commits. Keep `enable.auto.commit=false` explicit |
+| A3 | On the rolling update, compose re-attached the old anonymous volumes under the new tmpfs paths. The fix is `up -d -V --no-deps kafka schema-registry connect`, documented in README "Upgrading" | **Accepted as a one-time upgrade step.** `-V` (`--renew-anon-volumes`) replaces only **anonymous** volumes; the named volumes `kafka_data`/`pg_data`/`minio_data` are kept, so no data is lost. Those 3 services hold no state in their anonymous volumes (empty secrets/config dirs, Connect's unused `/kafka/data`, and `/kafka/logs` with the dropped log file). A fresh clone never needs it. The dangling count rose 17 → **22** (+5 = the 5 volumes found in probe V1). **AC2's `N0` is taken after this step (22 on this host).** The criterion is "no growth across `down` + `up`", not zero. The README's `docker volume rm <id>` (no `prune`) is correct, because pruning could hit other projects. Note: README "Upgrading" also suggests removing `spark:task5`. That is fine, but rollback then rebuilds the Task 5 image from the reverted tree instead of reusing the tag (the Consequences "Rollback" paragraph says the tag is still on the host) |
+
 ## Verdict (original, 2026-11-28 – superseded by the re-check above)
 
 **CHANGES NEEDED – spec edits only, the design is complete.** The spec (`docs/specs/task-6.md`: F1–F14, AC1–AC19,
