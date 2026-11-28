@@ -22,7 +22,7 @@ Times are UTC. Scratch evidence was kept in the session scratchpad (`…/scratch
 ## Changes made in this release (devops-owned / documentation only)
 - `README.md`: the "Expected timings" table now has the measured warm and cold values, and the clean-start
   Known-limitations bullet has the Task 6 measurements. The Operations daemon-restart row and Known limitations now
-  describe the AC6 gap and its workaround. The disk-growth figures (AC11) were added to "Maintenance".
+  describe the AC6 gap and its workaround (replaced in dbd8dec after the AC6 re-run, §8a). The disk-growth figures (AC11) were added to "Maintenance".
 - `docs/specs/task-6.md` AC3: the `git ls-files data/` expectation now allows `data/.gitkeep` (one-word wording fix).
 - Evidence: `docs/handovers/task-6-evidence/b1/` (phase 1, committed), `ac6/` (pre- and post-restart files),
   `ac10-logconfig.txt`, `ac11-disk.txt`.
@@ -247,7 +247,7 @@ restart (`ac6/rerun-A-journal.txt`, `ac6/rerun-B-journal.txt`; journal times are
 | `Stopping docker.service` → `Daemon shutdown complete` / `Stopped` | 20:29:03 → 20:29:39 = **36 s** (< 45) | 20:37:25 → 20:37:55.5 = **30.3 s** (< 45) |
 | `stop-sigterm timed out` / `Aborting` | none | none |
 | Spark exit at the stop | `stop requested (SIGTERM), draining 5 queries` 20:29:04Z, no clean stop; dockerd `failed to exit within 35s of signal 15 - using the force` at 20:29:38Z for c940581… (= spark) → **SIGKILL at 35 s (exit 137)**, the case accepted in R-Q2 | `stop requested (SIGTERM)` 20:37:25.666Z, `stopped cleanly` 20:37:25.678Z → **graceful, exit 0** (12 ms) |
-| Other forced stops (expected, ≤ 30 s budgets) | 858107… after 15 s, postgres (signal 2) and 954a4e… after 30 s | 858107… after 15 s, 954a4e… and postgres (signal 2) after 30 s |
+| Other forced stops (expected, ≤ 30 s budgets) | 858107… (= consumer) after 15 s, postgres (signal 2, 091d3a…) and 954a4e… (= connect) after 30 s | 858107… (= consumer) after 15 s, 954a4e… (= connect) and postgres (signal 2, 091d3a…) after 30 s |
 | New dockerd: `Restoring containers: start.` → `Loading containers: done.` | PID 70849, 20:29:39.28 → 20:29:41.46; **no** `stopping restart-manager` in between | PID 98291, 20:37:55.60 → 20:37:57.45; **no** `stopping restart-manager` in between |
 | All 10 long-running `StartedAt` > T0 | yes, all 20:29:40Z | yes, all 20:37:56Z |
 | All `(healthy)` with no command typed | by 20:31:21Z (T0 + 2 min 18 s, ≤ 5 min) | by 20:38:23Z (T0 + 59 s); Spark `queries started` 20:38:18Z |

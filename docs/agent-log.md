@@ -719,3 +719,7 @@ Format:
   Appended "Round 2" to `docs/handovers/task-6-review.md`. Verdict APPROVE, 0 blocking, 5 nits.
 - What went wrong: the evidence files do not say which container id is spark; verified live instead (nit R2-N4).
 - Handover to: orchestrator (commit), Head of Data (merge approval), then PR for AC16.
+
+### 2026-11-28 – orchestrator – Task 6 review round 2 nits R2-N3, R2-N4 (trivial doc fix)
+- What: docs/handovers/task-6-release.md: line 25 notes the AC6 workaround wording was replaced in dbd8dec; §8a names the force-stopped container ids (consumer, connect, postgres). Requested by the Head of Data before the PR.
+- What went wrong: nothing. R2-N1 (compose_check message wording), R2-N2 (ADR R3 wording) and R2-N5 (Spark/consumer usually force-stopped on a daemon restart) stay as recorded nits / backlog candidates.
