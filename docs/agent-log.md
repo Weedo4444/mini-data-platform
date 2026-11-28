@@ -723,3 +723,7 @@ Format:
 ### 2026-11-28 – orchestrator – Task 6 review round 2 nits R2-N3, R2-N4 (trivial doc fix)
 - What: docs/handovers/task-6-release.md: line 25 notes the AC6 workaround wording was replaced in dbd8dec; §8a names the force-stopped container ids (consumer, connect, postgres). Requested by the Head of Data before the PR.
 - What went wrong: nothing. R2-N1 (compose_check message wording), R2-N2 (ADR R3 wording) and R2-N5 (Spark/consumer usually force-stopped on a daemon restart) stay as recorded nits / backlog candidates.
+
+### 2026-11-28 – orchestrator – Task 6 PR #6 opened, AC16 recorded (trivial doc fix)
+- What: pushed the branch and opened PR #6 after the Head of Data's approval. CI run 46189013988 passed (check, unit-python, unit-spark). The release report now has AC16 PASS.
+- What went wrong: nothing. The merge is left to the Head of Data.

@@ -5,7 +5,7 @@
 | Author | `devops-engineer`, 2026-11-28 |
 | Branch | `task-6-automation-reliability`. Phase 1 ran at ea89463. The phase-1 evidence, the F1 smoke-test mask and the README `tail -4` fix were committed by the orchestrator in 45257ca. Phase 2 ran on 45257ca plus the uncommitted files listed under "Changes". The F5 fix is af8dbc9; the AC6 re-run (§8a) ran on af8dbc9 |
 | Review | round 1 **APPROVE**, 0 blocking (`docs/handovers/task-6-review.md`) |
-| Verdict | **READY TO MERGE (release PASS), with AC16 (CI) pending until the PR exists.** The first AC6 run failed (F5: after the daemon restart at 17:19:29Z `spark` stayed `Exited (1)`, §8). The fix in af8dbc9 (ADR 0006 R3: every `stop_grace_period` ≤ 35 s, `make check` rule) was re-tested per ADR 0006 R4 with two daemon restarts (§8a): both stopped in < 45 s with no abort, all 10 long-running services came back healthy with no command typed, and `make test` was ALL PASS 38/38 afterwards. Every other release item passed: fresh-clone deploy (AC3/AC4), B0 = B1 fingerprints (AC15), no dangling volumes (AC2), the AC19 tests with the stack stopped, the AC18 scan, N3. The README "Task 6" box is ticked. One recorded deviation: the R-A precondition "≥ 5 min healthy" was met by 8 services but not by spark/gold (§8a) |
+| Verdict | **READY TO MERGE (release PASS), AC16 (CI) PASS on PR #6.** The first AC6 run failed (F5: after the daemon restart at 17:19:29Z `spark` stayed `Exited (1)`, §8). The fix in af8dbc9 (ADR 0006 R3: every `stop_grace_period` ≤ 35 s, `make check` rule) was re-tested per ADR 0006 R4 with two daemon restarts (§8a): both stopped in < 45 s with no abort, all 10 long-running services came back healthy with no command typed, and `make test` was ALL PASS 38/38 afterwards. Every other release item passed: fresh-clone deploy (AC3/AC4), B0 = B1 fingerprints (AC15), no dangling volumes (AC2), the AC19 tests with the stack stopped, the AC18 scan, N3. The README "Task 6" box is ticked. One recorded deviation: the R-A precondition "≥ 5 min healthy" was met by 8 services but not by spark/gold (§8a) |
 | Stack state at handover | RUNNING, all 10 long-running services healthy, both one-shots `Exited (0)`, connector + task `RUNNING`, `make status` rc 0 |
 
 ## Environment
@@ -318,7 +318,7 @@ growth (≈ 7–14 GiB). The README "Maintenance" table holds these figures.
 | AC13 | **PASS** | every service name ≥ 2 mentions in README; image tags as in compose (reviewed in round 1, re-checked) |
 | AC14 | **PASS** | sections present (round 1). Spot runs: the Postgres-stop row (§5), the reset row (`make clean-start`, §2) and the disk row commands (AC11 sampler) behave as written. The daemon-restart row explains the cause and the recovery command (F5) |
 | AC15 | **PASS** | §3: `diff -r b0 b1` empty; E0 as expected; make targets rc 0; `make test` 38/38 twice; unit tests 60/48/83 |
-| AC16 | **PENDING** | CI runs only once the Task 6 PR exists (`gh pr checks`); not run yet. Static parts OK in review; `make check` rc 0 locally |
+| AC16 | **PASS** | PR #6, Actions run 46189013988 on c09ba59: `check` pass (8 s), `unit-python` pass (31 s), `unit-spark` pass (4 m 35 s); `gh pr checks 6` all pass |
 | AC17 | **PASS** | bare `make` prints the help in the fresh clone (§1); `unit-test` runs all three suites (§6) |
 | AC18 | **PASS after the F1 fix** | §7 |
 | AC19 | **PASS** | §6 |
@@ -340,7 +340,7 @@ growth (≈ 7–14 GiB). The README "Maintenance" table holds these figures.
 - **Hosts whose systemd stop timeout is shorter than 45 s** are not covered by the 35 s budget; the README optional
   drop-in covers them.
 - A **real host reboot** was not tested (optional; the Head of Data did not run one).
-- **AC16 CI** has not run yet (needs the PR).
+- **AC16 CI** passed on PR #6 (run 46189013988).
 - **A truly new machine:** base image pulls (≈ 10.5 GB on disk) were not measured. The base images stayed on the host
   per Q1 a, so the AC3 timing is "no project images, base images present". The `--no-cache` build gives the real build
   time for the project images.
