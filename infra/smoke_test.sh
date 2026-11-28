@@ -42,7 +42,9 @@
 #   BUCKET                  the lake bucket; default = S3_BUCKET from the environment, else S3_BUCKET from .env (only
 #                           that key is read), else lake – the same precedence docker compose uses for the services
 #   SMOKE_GOLD_RUNS         default 3 – T5-AC21: distinct gold runs the memory sampler must cover (spec AC21)
-#   SMOKE_GOLD_WAIT_SEC     default 240 – T5-AC21: how long to wait for one gold service run to finish
+#   SMOKE_GOLD_WAIT_SEC     default GOLD_RUN_TIMEOUT_SEC (env, else the .env line, else the code default 240) + 15 s
+#                           scheduler grace + 15 s margin = 270 – T5-AC21: how long to wait for one gold service run
+#                           (a run may legitimately last timeout + grace before its failed line, review R2-1)
 # Needs on the host: bash, docker compose, python3 (no jq, no host ports: everything runs through `compose exec`,
 # so the test also works for a second project whose host ports differ).
 set -u
@@ -53,15 +55,21 @@ SMOKE_READY_SEC="${SMOKE_READY_SEC:-300}"
 SMOKE_QUIET_SEC="${SMOKE_QUIET_SEC:-60}"
 # Bucket: same precedence as compose's ${S3_BUCKET:-lake} (shell env over .env). Only the S3_BUCKET line of .env is
 # read (never the whole file, which holds secrets); quotes, CR and an unquoted ` # comment` are stripped like compose does.
-env_bucket() {
+# env_key KEY prints the value of the last KEY= line of .env (nothing else of the file is read).
+env_key() {
     [ -f .env ] || return 0
-    sed -n 's/^[[:space:]]*S3_BUCKET[[:space:]]*=[[:space:]]*//p' .env | tail -n 1 \
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" .env | tail -n 1 \
         | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' | tr -d "\r\"'"
 }
+env_bucket() { env_key S3_BUCKET; }
 BUCKET="${BUCKET:-${S3_BUCKET:-$(env_bucket)}}"
 BUCKET="${BUCKET:-lake}"
 SMOKE_GOLD_RUNS="${SMOKE_GOLD_RUNS:-3}"
-SMOKE_GOLD_WAIT_SEC="${SMOKE_GOLD_WAIT_SEC:-240}"
+# A gold run may last GOLD_RUN_TIMEOUT_SEC + the scheduler's 15 s TIMEOUT_GRACE_SEC (spark/app/gold_service.py) before
+# it logs its line; +15 s margin for the scheduler/JVM start. Same precedence as compose (env > .env > code default 240).
+gold_run_timeout="${GOLD_RUN_TIMEOUT_SEC:-$(env_key GOLD_RUN_TIMEOUT_SEC)}"
+case "${gold_run_timeout:-x}" in *[!0-9]*) gold_run_timeout=240 ;; esac
+SMOKE_GOLD_WAIT_SEC="${SMOKE_GOLD_WAIT_SEC:-$(( gold_run_timeout + 15 + 15 ))}"
 CONNECTOR=shop-postgres-cdc
 TABLES="customers products orders"
 
@@ -1060,9 +1068,15 @@ wait_gold_run() {
 # midway), then, while fewer than SMOKE_GOLD_RUNS runs were sampled, restart the IDLE service: it runs again at once.
 # Only the service writes gold here (single writer, ADR 0005 section 4). Cost: ~30-60 s per extra run, usually 0-1.
 gold_prefix=$(docker inspect -f '{{.Name}}' "$($COMPOSE ps -q gold)" 2>/dev/null | sed 's|^/||; s|-gold-[0-9]*$||')
-wait_gold_run "$gold_restart_ts" || info "T5-AC21: the gold boot run after the quiet window did not finish in ${SMOKE_GOLD_WAIT_SEC}s"
+# If the boot run did not finish in time it may still be running: never restart gold then (review R2-1); T5-AC21
+# below FAILs on the missing runs and names this reason.
+gold_boot_timeout=""
+if ! wait_gold_run "$gold_restart_ts"; then
+    gold_boot_timeout=1
+    info "T5-AC21: the gold boot run after the quiet window did not finish in ${SMOKE_GOLD_WAIT_SEC}s; extra gold runs skipped (a run may still be in progress, it is never restarted midway)"
+fi
 gold_extra=0
-while [ "$(gold_runs_sampled "$gold_prefix")" -lt "$SMOKE_GOLD_RUNS" ] && [ "$gold_extra" -lt "$SMOKE_GOLD_RUNS" ]; do
+while [ -z "$gold_boot_timeout" ] && [ "$(gold_runs_sampled "$gold_prefix")" -lt "$SMOKE_GOLD_RUNS" ] && [ "$gold_extra" -lt "$SMOKE_GOLD_RUNS" ]; do
     gold_extra=$((gold_extra + 1))
     info "T5-AC21: $(gold_runs_sampled "$gold_prefix") gold run(s) sampled so far, restarting the idle gold service for one more run"
     GOLD_STOPPED=1
@@ -1174,12 +1188,12 @@ read -r a_sp_pct a_sp a_mi_pct a_mi a_go_pct a_go a_sim a_sim_gold a_gold_n a_n 
 a_runs=$(gold_runs_sampled "${spark_name%-spark-*}")
 minio_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q minio)" 2>/dev/null)
 gold_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q gold)" 2>/dev/null)
-if [ "${a_gold_n:-0}" -gt 0 ] && [ "${a_runs:-0}" -ge "$SMOKE_GOLD_RUNS" ] && [ "${minio_limit:-0}" -gt 0 ] && [ "${gold_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ] \
+if [ -z "$gold_boot_timeout" ] && [ "${a_gold_n:-0}" -gt 0 ] && [ "${a_runs:-0}" -ge "$SMOKE_GOLD_RUNS" ] && [ "${minio_limit:-0}" -gt 0 ] && [ "${gold_limit:-0}" -gt 0 ] && [ "$ooms" = 0 ] \
    && python3 -c 'import sys; a = [float(x) for x in sys.argv[1:]]; sys.exit(0 if max(a[:3]) < 90 and a[3] <= 6144 else 1)' \
         "$a_sp_pct" "$a_mi_pct" "$a_go_pct" "$a_sim"; then
     pass T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% | minio ${a_mi}MiB=${a_mi_pct}% | gold ${a_go}MiB=${a_go_pct}% (< 90% each) | stack simultaneous max ${a_sim}MiB, with a gold run active ${a_sim_gold}MiB (<= 6144) over $a_gold_n gold-active of $a_n samples = $a_runs distinct gold runs (>= $SMOKE_GOLD_RUNS) | OOMKilled=0"
 else
-    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% minio ${a_mi}MiB=${a_mi_pct}% (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}% (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0), distinct gold runs=${a_runs:-0} (need >= $SMOKE_GOLD_RUNS) | OOMKilled containers=$ooms"
+    fail T5-AC21 "spark ${a_sp}MiB=${a_sp_pct}% minio ${a_mi}MiB=${a_mi_pct}% (limit ${minio_limit:-<none>}) gold ${a_go}MiB=${a_go_pct}% (limit ${gold_limit:-<none>}) | simultaneous max ${a_sim}MiB, gold-active ${a_sim_gold}MiB | gold-active samples=${a_gold_n:-0} (need > 0), distinct gold runs=${a_runs:-0} (need >= $SMOKE_GOLD_RUNS)${gold_boot_timeout:+ | gold boot run after the quiet window not finished in ${SMOKE_GOLD_WAIT_SEC}s, extra runs skipped (no restart mid-run)} | OOMKilled containers=$ooms"
 fi
 
 # T5-AC22 – no secret and no customer PII in the logs of spark, gold, minio, minio-init. The secrets are read into shell

@@ -10,7 +10,7 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
   [release report](docs/handovers/task-2-release.md)
 - [x] Task 3 – Kafka + Schema Registry + consumer – [release report](docs/handovers/task-3-release.md)
 - [x] Task 4 – Spark Structured Streaming – [release report](docs/handovers/task-4-release.md)
-- [ ] Task 5 – MinIO + Delta Lake (built on branch `task-5-delta-lake`; review and release pending)
+- [x] Task 5 – MinIO + Delta Lake – [release report](docs/handovers/task-5-release.md)
 - [ ] Task 6 – Automation & reliability
 
 ## Architecture
@@ -70,8 +70,11 @@ Task 4 release: `up` returned after 29 s; all 7 long-running services (incl. `sp
 Task 5 adds: minio (healthy after a few seconds) → `minio-init` (creates the bucket `lake`, the policy `lake-rw` and the
 Spark user, then exits 0) → `spark` and `gold` (both wait for `minio-init` to complete). The `spark` job creates the
 empty bronze/silver Delta tables at start, then streams; the `gold` service runs its first batch right away (logged as
-`skipped` while silver does not exist yet), retries after ≤ 60 s and then every 5 min. Measured timings: see the Task 5
-release report.
+`skipped` while silver does not exist yet), retries after ≤ 60 s and then every 5 min.
+Task 5 release (`down -v && up -d --build`, warm build cache, rebuilt spark image): `up` returned after 35 s; `minio-init`
+Exited (0) at +18 s, all 9 long-running services healthy at +37 s, `connect-init` Exited (0) / connector `RUNNING` at +36 s;
+first bronze + silver rows at +58 s; first gold run `skipped` at +22 s, first `gold run status=ok` with facts
+(`fact_orders:130`) at +99 s (times after `down -v` returned) – see the [Task 5 release report](docs/handovers/task-5-release.md).
 Compose refuses to start if `POSTGRES_USER`, `POSTGRES_PASSWORD`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`,
 `SPARK_S3_ACCESS_KEY` or `SPARK_S3_SECRET_KEY` is missing (`required variable ... is missing`).
 
@@ -96,9 +99,11 @@ The Task 2 checks print as `AC2` … `AC11`, `AC22`, `LIVE`; the Task 3 checks a
 The `T5-` section **stops the simulator for a quiet window** (`SMOKE_QUIET_SEC`, default 60 s; it is always started
 again, also on Ctrl-C) so that bronze, silver and gold can be compared with Kafka and Postgres exactly, and runs one gold
 batch like `make gold`. For T5-AC21 the memory sampler must cover ≥ 3 gold runs (`SMOKE_GOLD_RUNS`): if fewer were
-sampled, the test restarts the idle `gold` service (it runs once at start) until 3 are covered (~30–60 s each). The lake
+sampled, the test restarts the idle `gold` service (it runs once at start) until 3 are covered (~30–60 s each). It first
+waits for the service's run after the quiet window (`SMOKE_GOLD_WAIT_SEC`, default `GOLD_RUN_TIMEOUT_SEC` + 30 s = 270 s)
+and never restarts gold while a run may still be in progress: if that wait times out, T5-AC21 FAILs and says so. The lake
 bucket follows `S3_BUCKET` (environment, then `.env`, default `lake`), as in the Makefile targets.
-A full `make test` takes ~12–15 min on a stack that has streamed for ≥ 5 min.
+A full `make test` takes ~9–12 min on a stack that has streamed for ≥ 5 min (Task 5 release: 8.9–10.1 min over three runs).
 
 **Simulator settings** (in `.env` or per command; see `docs/specs/task-1.md` for all values):
 ```bash
@@ -489,7 +494,7 @@ only; users and policies are managed by `minio-init` / `mc admin`.)
 **2. `mc` (MinIO client), no install on the host** – runs in a one-shot container of the MinIO image with the root login
 from `.env` (`MC` helper; `make lake-ls` wraps it):
 ```bash
-make lake-ls                         # tree of the bucket, 2 levels
+make lake-ls                         # tree of the bucket: layers, tables and one level below them (mc tree --depth 2)
 make lake-ls P=silver/orders/_delta_log
 MC() { docker compose run --rm --no-deps -T --entrypoint mc-local minio-init "$@"; }   # any mc command:
 MC ls local/lake/gold/
@@ -620,7 +625,8 @@ arro3.core.Table
   ```
   Expected (spec N3; measured values in the Task 5 release report): all services healthy ≈ 1 min after `up` on a warm
   build cache (the first build adds the image pulls, the jar downloads and the MinIO source build); first bronze rows
-  ≤ 5 min, silver = Postgres ≤ 7 min, first gold run with facts ≤ 12 min. No manual step.
+  ≤ 5 min, silver = Postgres ≤ 7 min, first gold run with facts ≤ 12 min. No manual step. Measured at the Task 5
+  release: all healthy +37 s, first bronze/silver rows +58 s, first gold `status=ok` with facts +99 s after `down -v`.
 - **Gold lags silver** by up to one gold interval (`GOLD_INTERVAL_SEC`, default 5 min, plus the run time ≈ 20–60 s).
   `make gold` refreshes it on demand.
 - **`make spark-reset` loses bronze history older than Kafka's retention (7 days):** the stream rebuilds bronze from

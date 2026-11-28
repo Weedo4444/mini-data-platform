@@ -16,11 +16,19 @@
 # One-shot containers only (AVRO producer from the SR image, spark-sql from the spark image, mc from the MinIO image),
 # never `exec` into a running JVM service (Task 3 F10 / spec R12).
 #
-# Environment: COMPOSE (default "docker compose"), BUCKET (default lake, = S3_BUCKET). Needs bash, docker compose,
-# python3 on the host.
+# Environment: COMPOSE (default "docker compose"), BUCKET (default: S3_BUCKET from the environment, else the S3_BUCKET
+# line of .env, else lake – the same precedence as infra/smoke_test.sh and compose). Run from the repo root. Needs bash,
+# docker compose, python3 on the host.
 set -u
 
 COMPOSE="${COMPOSE:-docker compose}"
+# Only the S3_BUCKET line of .env is read (the file holds secrets); quotes, CR, ` # comment` stripped like compose does.
+env_bucket() {
+    [ -f .env ] || return 0
+    sed -n 's/^[[:space:]]*S3_BUCKET[[:space:]]*=[[:space:]]*//p' .env | tail -n 1 \
+        | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' | tr -d "\r\"'"
+}
+BUCKET="${BUCKET:-${S3_BUCKET:-$(env_bucket)}}"
 BUCKET="${BUCKET:-lake}"
 TOPIC=t4test.public.orders
 SUBJECT=$TOPIC-value
