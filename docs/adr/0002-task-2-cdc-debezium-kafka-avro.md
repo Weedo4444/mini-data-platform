@@ -44,7 +44,8 @@ Constraints:
   For each table, CREATE + INSERT + `ALTER … REPLICA IDENTITY FULL` run in **one** transaction (`simulator/db.py`
   `ensure_table`). `RESET_DATA=true` drops the 3 tables in one transaction first.
 - Lecturer's lab (`reference/debezium-tutorial.md`): `quay.io/debezium/connect:2.7`, REST registration,
-  `decimal.handling.mode=string`, `tombstones.on.delete=false`, heartbeat, `publication.autocreate.mode=filtered`,
+  `decimal.handling.mode=string`, `tombstones.on.delete=false`, heartbeat, `publication.autocreate.mode=filtered`
+  (the lab's setting only; our connector uses `all_tables` instead, see section 6 and `connect/shop-postgres-cdc.json`),
   schemaless JSON, one `localhost` listener. We keep its shape and fix the known problems (listeners, AVRO, pinning,
   automatic registration). We also **deviate on the publication mode** (section 6).
 - Laptop: the 3 new JVMs must stay at about 2.5 GB (N4). Spark comes later.
