@@ -1,11 +1,26 @@
 # ADR 0006: Task 6 – hardened compose conventions, a gated connector watchdog, a no-JVM `make status`, a scratch-project test database, CI
 
-- Status: proposed (CHANGES NEEDED to the spec, see Verdict; the design below is complete)
+- Status: accepted – **APPROVED** (re-check 2026-11-28, see "Re-check"); Design approved by the Head of Data 2026-11-28
 - Date: 2026-11-28
 - Task: 6
-- Author: data-architect (agent), approved by: <human>
+- Author: data-architect (agent), approved by: Head of Data (Design approval, 2026-11-28)
 
-## Verdict
+## Re-check (2026-11-28) – verdict APPROVED
+
+I re-read `docs/specs/task-6.md` (commit `15726eb` plus the uncommitted working tree with the analyst's B1 changes)
+against this ADR. All three blockers are resolved:
+
+| # | Resolution in the spec | Matches the ADR |
+|---|---|---|
+| B1 | Head of Data decided **(a)** on 2026-11-28. F1: `make env` generates 5 values: 3 secrets of 32 `[A-Za-z0-9]`, `MINIO_ROOT_USER=admin-<14>` and `SPARK_S3_ACCESS_KEY=spark-<14>`. AC4 loops over the 5 keys and expects `len` 32/20, `charset=ok`, `placeholder=differs`, `git=0`, `printed=0`, `keys-differ`, then `minio-init` exit 0 with the random keys. Block 3, R16, Known limitations, Out of scope, discovery F and the Upgrading note record CVE-2026-41145 / -40344 as an accepted residual risk | yes (§5, §11) |
+| B2 | AC3 (and Q1, D1) use `docker compose down -v` + `docker image rm $(docker compose config --images \| grep '^mini-data-platform-' \| sort -u)` and record the remaining count | yes |
+| B3 | AC10 uses the non-reclaimable rule (`anon + kernel − slab_reclaimable` < 90 % of `mem_limit`, `oom_kill = 0`, `OOMKilled=false`, ≤ 6 GB stack sum) with a `NONRECL` helper reading cgroup v2 `memory.stat`/`memory.events`; spark's `2560m` escalation applies only at non-reclaimable ≥ 90 % | yes (§7) |
+
+Names and paths (`cdc-watchdog`, `make simulator-test`, `infra/make_env.py`, prerequisites, 53 simulator tests) match
+§1–§12. The Head of Data approved the Design (spec, `## Data model`, this ADR) on 2026-11-28. Build may start with step
+0 = B0 capture (§12). One non-blocking note was added (§14 N-A6).
+
+## Verdict (original, 2026-11-28 – superseded by the re-check above)
 
 **CHANGES NEEDED – spec edits only, the design is complete.** The spec (`docs/specs/task-6.md`: F1–F14, AC1–AC19,
 N1–N9, Q1–Q10 decided) and the data model (D1–D4, I1–I8) fit the platform. Every design point the spec left to the
@@ -313,7 +328,7 @@ File `infra/make_env.py` (devops-engineer, stdlib only). Target `env:` → `pyth
   every other line (comments, commented keys, order) stays byte-identical, so AC4's key diff is empty. Write via
   `os.open(".env", O_WRONLY|O_CREAT|O_EXCL, 0o600)`: atomic never-overwrite, mode `600` whatever the umask.
 - Generated keys: `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, `SPARK_S3_SECRET_KEY` → 32 characters `[A-Za-z0-9]` via
-  `secrets.choice`. **If B1 is accepted:** also `MINIO_ROOT_USER` → `admin-` + 14 random characters, and
+  `secrets.choice`. **B1 = (a), Head of Data 2026-11-28:** also `MINIO_ROOT_USER` → `admin-` + 14 random characters, and
   `SPARK_S3_ACCESS_KEY` → `spark-` + 14 random characters (20 characters, they always differ, MinIO minimum 3). Alphanumerics only, so
   no quoting issue in compose, JDBC or `mc`.
 - Output: one line naming the created file, its mode and the generated **key names**. Never a value. Exit 0.
@@ -425,7 +440,7 @@ File `.github/workflows/ci.yml` (devops-engineer):
 
 | Risk | Ruling |
 |---|---|
-| **MinIO archived upstream** | **Revised (B1).** Still no replacement (out of scope, and MinIO is in the course diagram), but there is now a concrete trigger: CVE-2026-41145 / -40344 (write without the secret, valid access key needed), fixed only in AIStor. Mitigation: loopback-only ports (unchanged), **random access keys via `make env`** (pending Head of Data). Residual risk: a local process or container that learns the access key from `.env` (mode 600) or the container env. CVE-2026-42600 (path traversal, internode `ReadMultiple` storage endpoint) is not on our single-node S3 path; listed for completeness. Re-evaluate when the Head of Data wants a maintained S3 server (new ADR) |
+| **MinIO archived upstream** | **Revised (B1).** Still no replacement (out of scope, and MinIO is in the course diagram), but there is now a concrete trigger: CVE-2026-41145 / -40344 (write without the secret, valid access key needed), fixed only in AIStor. Mitigation: loopback-only ports (unchanged), **random access keys via `make env`** (Head of Data B1 = (a), 2026-11-28; residual risk accepted, spec R16). Residual risk: a local process or container that learns the access key from `.env` (mode 600) or the container env. CVE-2026-42600 (path traversal, internode `ReadMultiple` storage endpoint) is not on our single-node S3 path; listed for completeness. Re-evaluate when the Head of Data wants a maintained S3 server (new ADR) |
 | Debezium superuser (Q9 a, ADR 0002 D4) | **Confirmed.** Loopback-only, synthetic data, `FOR ALL TABLES` needs a superuser. Unchanged in Known limitations |
 | Unhealthy containers not restarted (Q4 a) | **Confirmed.** The only observed "hung-but-healthy" case (connector task `FAILED` while Connect is healthy) is now healed by the watchdog. The rest is covered by self-exit + restart policy and shown by `make status`. No Docker socket mount |
 | Manual lake maintenance (Q8 a) | **Confirmed**, with the measured cadence (AC11). Measuring note: `docker system df -v` reports the **apparent** size of `kafka_data` (1.8 GB on the live stack) because Kafka preallocates sparse 10 MB index files; real usage is **22 MB** (`du -s` in the container). AC11 must use `du -s` (Kafka, Postgres) and `MC du` (MinIO) |
@@ -510,6 +525,7 @@ Scratch projects `t6probe` and `t6probe-simtest` (no host ports, own networks an
 | N-A3 | analyst | AC2: the image `VOLUME`s are more than the spec lists (kafka ×3, SR ×1, connect ×3, postgres). The AC2 command is already generic; only the expectation text should not name Connect alone |
 | N-A4 | analyst | AC11: measure volumes with `du -s` inside the container (Kafka, Postgres) and `MC du` (MinIO), not `docker system df -v` (sparse Kafka index files, section 11) |
 | N-A5 | analyst | AC4/F1 if B1 is accepted: 5 generated keys; `MINIO_ROOT_USER`/`SPARK_S3_ACCESS_KEY` length 20 |
+| N-A6 | analyst / devops-engineer (re-check) | `minio-init.sh` logs the Spark access key (`user <key> created/updated`, `ok … spark_user=<key>`), and AC4 relies on that line. This is accepted: anyone who can read Docker logs is in the `docker` group and can read the container env anyway, and `infra/minio/*` stays untouched (F13). So "never printed" (block 3) means the `make env` output and the new outputs (AC18), and AC18's secret scan covers the 3 secrets, not the access keys. No change needed |
 | N-M1 | data-modeler | D2.2's connector line is read with Python `urllib` in the Kafka probe container instead of curl (one container start fewer); same fields, `trace` never read. Exit code `2` kept. I8 confirmed (I8-a, I8-b): the threshold stays 60 s |
 | N-D1 | data-engineer | `lake_probe.sh` must print only the extracted fields (privacy rule, section 3). `kafka_probe.py` must not create a consumer group (check `make groups`). Use the existing `cdc-ctl.sh` helpers (`http`, `log`, `check_running`) in `watch` |
 | N-D2 | devops-engineer | AC3 (after B2): the host still has `mini-data-platform-*:latest` images from Tasks 1–4 (≈ 4.5 GB); they are not referenced after F2 and can be removed together with the project images. The 17 pre-existing dangling volumes are the Head of Data's to prune (they may belong to other work) – record `N0` in AC2 |
