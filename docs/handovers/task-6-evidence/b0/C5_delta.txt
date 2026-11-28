@@ -1,0 +1,360 @@
+# C5 Delta tables: schema (df.schema.json) + DESCRIBE DETAIL (format, partitioning, properties, protocol); no ids/sizes/times
+table bronze/customers
+  status present
+  location <lake>/bronze/customers
+  format "delta"
+  partitionColumns ["ingest_date"]
+  clusteringColumns []
+  properties {"delta.appendOnly": "true"}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 20d2f7c3f1cb34150679286b2f4559623e6e5201b6b13f2af90120fe449ea521
+  field 1 customer_id int nullable=true
+  field 2 first_name string nullable=true
+  field 3 last_name string nullable=true
+  field 4 email string nullable=true
+  field 5 city string nullable=true
+  field 6 country string nullable=true
+  field 7 is_active boolean nullable=true
+  field 8 signup_ts timestamp nullable=true
+  field 9 cdc_op string nullable=true
+  field 10 cdc_is_snapshot boolean nullable=true
+  field 11 cdc_is_delete boolean nullable=true
+  field 12 cdc_source_ts timestamp nullable=true
+  field 13 cdc_ts timestamp nullable=true
+  field 14 cdc_ts_us bigint nullable=true
+  field 15 cdc_ts_ns bigint nullable=true
+  field 16 cdc_lsn bigint nullable=true
+  field 17 cdc_tx_id bigint nullable=true
+  field 18 cdc_table string nullable=true
+  field 19 kafka_topic string nullable=true
+  field 20 kafka_partition int nullable=true
+  field 21 kafka_offset bigint nullable=true
+  field 22 kafka_ts timestamp nullable=true
+  field 23 kafka_key_schema_id int nullable=true
+  field 24 kafka_value_schema_id int nullable=true
+  field 25 ingest_ts timestamp nullable=true
+  field 26 ingest_batch_id bigint nullable=true
+  field 27 before struct<customer_id:int,first_name:string,last_name:string,email:string,city:string,country:string,is_active:boolean,signup_ts:string> nullable=true
+  field 28 after struct<customer_id:int,first_name:string,last_name:string,email:string,city:string,country:string,is_active:boolean,signup_ts:string> nullable=true
+  field 29 cdc_source struct<version:string,connector:string,name:string,ts_ms:bigint,snapshot:string,db:string,sequence:string,ts_us:bigint,ts_ns:bigint,schema:string,table:string,txId:bigint,lsn:bigint,xmin:bigint> nullable=true
+  field 30 cdc_transaction struct<id:string,total_order:bigint,data_collection_order:bigint> nullable=true
+  field 31 ingest_date date nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"first_name","nullable":true,"type":"string"},{"metadata":{},"name":"last_name","nullable":true,"type":"string"},{"metadata":{},"name":"email","nullable":true,"type":"string"},{"metadata":{},"name":"city","nullable":true,"type":"string"},{"metadata":{},"name":"country","nullable":true,"type":"string"},{"metadata":{},"name":"is_active","nullable":true,"type":"boolean"},{"metadata":{},"name":"signup_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_op","nullable":true,"type":"string"},{"metadata":{},"name":"cdc_is_snapshot","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_is_delete","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_source_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_ts_us","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_ts_ns","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_tx_id","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_table","nullable":true,"type":"string"},{"metadata":{},"name":"kafka_topic","nullable":true,"type":"string"},{"metadata":{},"name":"kafka_partition","nullable":true,"type":"integer"},{"metadata":{},"name":"kafka_offset","nullable":true,"type":"long"},{"metadata":{},"name":"kafka_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"kafka_key_schema_id","nullable":true,"type":"integer"},{"metadata":{},"name":"kafka_value_schema_id","nullable":true,"type":"integer"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"},{"metadata":{},"name":"before","nullable":true,"type":{"fields":[{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"first_name","nullable":true,"type":"string"},{"metadata":{},"name":"last_name","nullable":true,"type":"string"},{"metadata":{},"name":"email","nullable":true,"type":"string"},{"metadata":{},"name":"city","nullable":true,"type":"string"},{"metadata":{},"name":"country","nullable":true,"type":"string"},{"metadata":{},"name":"is_active","nullable":true,"type":"boolean"},{"metadata":{},"name":"signup_ts","nullable":true,"type":"string"}],"type":"struct"}},{"metadata":{},"name":"after","nullable":true,"type":{"fields":[{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"first_name","nullable":true,"type":"string"},{"metadata":{},"name":"last_name","nullable":true,"type":"string"},{"metadata":{},"name":"email","nullable":true,"type":"string"},{"metadata":{},"name":"city","nullable":true,"type":"string"},{"metadata":{},"name":"country","nullable":true,"type":"string"},{"metadata":{},"name":"is_active","nullable":true,"type":"boolean"},{"metadata":{},"name":"signup_ts","nullable":true,"type":"string"}],"type":"struct"}},{"metadata":{},"name":"cdc_source","nullable":true,"type":{"fields":[{"metadata":{},"name":"version","nullable":true,"type":"string"},{"metadata":{},"name":"connector","nullable":true,"type":"string"},{"metadata":{},"name":"name","nullable":true,"type":"string"},{"metadata":{},"name":"ts_ms","nullable":true,"type":"long"},{"metadata":{},"name":"snapshot","nullable":true,"type":"string"},{"metadata":{},"name":"db","nullable":true,"type":"string"},{"metadata":{},"name":"sequence","nullable":true,"type":"string"},{"metadata":{},"name":"ts_us","nullable":true,"type":"long"},{"metadata":{},"name":"ts_ns","nullable":true,"type":"long"},{"metadata":{},"name":"schema","nullable":true,"type":"string"},{"metadata":{},"name":"table","nullable":true,"type":"string"},{"metadata":{},"name":"txId","nullable":true,"type":"long"},{"metadata":{},"name":"lsn","nullable":true,"type":"long"},{"metadata":{},"name":"xmin","nullable":true,"type":"long"}],"type":"struct"}},{"metadata":{},"name":"cdc_transaction","nullable":true,"type":{"fields":[{"metadata":{},"name":"id","nullable":true,"type":"string"},{"metadata":{},"name":"total_order","nullable":true,"type":"long"},{"metadata":{},"name":"data_collection_order","nullable":true,"type":"long"}],"type":"struct"}},{"metadata":{},"name":"ingest_date","nullable":true,"type":"date"}],"type":"struct"}
+table bronze/products
+  status present
+  location <lake>/bronze/products
+  format "delta"
+  partitionColumns ["ingest_date"]
+  clusteringColumns []
+  properties {"delta.appendOnly": "true"}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 6ec30890b3dfaf0d760942bd84394f86befa212cbcda05ff8d9376bc99af450b
+  field 1 product_id int nullable=true
+  field 2 sku string nullable=true
+  field 3 product_name string nullable=true
+  field 4 category string nullable=true
+  field 5 unit_price decimal(10,2) nullable=true
+  field 6 weight_kg decimal(10,3) nullable=true
+  field 7 stock_qty int nullable=true
+  field 8 is_available boolean nullable=true
+  field 9 created_ts timestamp nullable=true
+  field 10 unit_price_change decimal(11,2) nullable=true
+  field 11 cdc_op string nullable=true
+  field 12 cdc_is_snapshot boolean nullable=true
+  field 13 cdc_is_delete boolean nullable=true
+  field 14 cdc_source_ts timestamp nullable=true
+  field 15 cdc_ts timestamp nullable=true
+  field 16 cdc_ts_us bigint nullable=true
+  field 17 cdc_ts_ns bigint nullable=true
+  field 18 cdc_lsn bigint nullable=true
+  field 19 cdc_tx_id bigint nullable=true
+  field 20 cdc_table string nullable=true
+  field 21 kafka_topic string nullable=true
+  field 22 kafka_partition int nullable=true
+  field 23 kafka_offset bigint nullable=true
+  field 24 kafka_ts timestamp nullable=true
+  field 25 kafka_key_schema_id int nullable=true
+  field 26 kafka_value_schema_id int nullable=true
+  field 27 ingest_ts timestamp nullable=true
+  field 28 ingest_batch_id bigint nullable=true
+  field 29 before struct<product_id:int,sku:string,product_name:string,category:string,unit_price:string,weight_kg:string,stock_qty:int,is_available:boolean,created_ts:string> nullable=true
+  field 30 after struct<product_id:int,sku:string,product_name:string,category:string,unit_price:string,weight_kg:string,stock_qty:int,is_available:boolean,created_ts:string> nullable=true
+  field 31 cdc_source struct<version:string,connector:string,name:string,ts_ms:bigint,snapshot:string,db:string,sequence:string,ts_us:bigint,ts_ns:bigint,schema:string,table:string,txId:bigint,lsn:bigint,xmin:bigint> nullable=true
+  field 32 cdc_transaction struct<id:string,total_order:bigint,data_collection_order:bigint> nullable=true
+  field 33 ingest_date date nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"sku","nullable":true,"type":"string"},{"metadata":{},"name":"product_name","nullable":true,"type":"string"},{"metadata":{},"name":"category","nullable":true,"type":"string"},{"metadata":{},"name":"unit_price","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"weight_kg","nullable":true,"type":"decimal(10,3)"},{"metadata":{},"name":"stock_qty","nullable":true,"type":"integer"},{"metadata":{},"name":"is_available","nullable":true,"type":"boolean"},{"metadata":{},"name":"created_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"unit_price_change","nullable":true,"type":"decimal(11,2)"},{"metadata":{},"name":"cdc_op","nullable":true,"type":"string"},{"metadata":{},"name":"cdc_is_snapshot","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_is_delete","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_source_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_ts_us","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_ts_ns","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_tx_id","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_table","nullable":true,"type":"string"},{"metadata":{},"name":"kafka_topic","nullable":true,"type":"string"},{"metadata":{},"name":"kafka_partition","nullable":true,"type":"integer"},{"metadata":{},"name":"kafka_offset","nullable":true,"type":"long"},{"metadata":{},"name":"kafka_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"kafka_key_schema_id","nullable":true,"type":"integer"},{"metadata":{},"name":"kafka_value_schema_id","nullable":true,"type":"integer"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"},{"metadata":{},"name":"before","nullable":true,"type":{"fields":[{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"sku","nullable":true,"type":"string"},{"metadata":{},"name":"product_name","nullable":true,"type":"string"},{"metadata":{},"name":"category","nullable":true,"type":"string"},{"metadata":{},"name":"unit_price","nullable":true,"type":"string"},{"metadata":{},"name":"weight_kg","nullable":true,"type":"string"},{"metadata":{},"name":"stock_qty","nullable":true,"type":"integer"},{"metadata":{},"name":"is_available","nullable":true,"type":"boolean"},{"metadata":{},"name":"created_ts","nullable":true,"type":"string"}],"type":"struct"}},{"metadata":{},"name":"after","nullable":true,"type":{"fields":[{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"sku","nullable":true,"type":"string"},{"metadata":{},"name":"product_name","nullable":true,"type":"string"},{"metadata":{},"name":"category","nullable":true,"type":"string"},{"metadata":{},"name":"unit_price","nullable":true,"type":"string"},{"metadata":{},"name":"weight_kg","nullable":true,"type":"string"},{"metadata":{},"name":"stock_qty","nullable":true,"type":"integer"},{"metadata":{},"name":"is_available","nullable":true,"type":"boolean"},{"metadata":{},"name":"created_ts","nullable":true,"type":"string"}],"type":"struct"}},{"metadata":{},"name":"cdc_source","nullable":true,"type":{"fields":[{"metadata":{},"name":"version","nullable":true,"type":"string"},{"metadata":{},"name":"connector","nullable":true,"type":"string"},{"metadata":{},"name":"name","nullable":true,"type":"string"},{"metadata":{},"name":"ts_ms","nullable":true,"type":"long"},{"metadata":{},"name":"snapshot","nullable":true,"type":"string"},{"metadata":{},"name":"db","nullable":true,"type":"string"},{"metadata":{},"name":"sequence","nullable":true,"type":"string"},{"metadata":{},"name":"ts_us","nullable":true,"type":"long"},{"metadata":{},"name":"ts_ns","nullable":true,"type":"long"},{"metadata":{},"name":"schema","nullable":true,"type":"string"},{"metadata":{},"name":"table","nullable":true,"type":"string"},{"metadata":{},"name":"txId","nullable":true,"type":"long"},{"metadata":{},"name":"lsn","nullable":true,"type":"long"},{"metadata":{},"name":"xmin","nullable":true,"type":"long"}],"type":"struct"}},{"metadata":{},"name":"cdc_transaction","nullable":true,"type":{"fields":[{"metadata":{},"name":"id","nullable":true,"type":"string"},{"metadata":{},"name":"total_order","nullable":true,"type":"long"},{"metadata":{},"name":"data_collection_order","nullable":true,"type":"long"}],"type":"struct"}},{"metadata":{},"name":"ingest_date","nullable":true,"type":"date"}],"type":"struct"}
+table bronze/orders
+  status present
+  location <lake>/bronze/orders
+  format "delta"
+  partitionColumns ["ingest_date"]
+  clusteringColumns []
+  properties {"delta.appendOnly": "true"}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 615cafa12323972b7fb5ffc0422628ddf53c231ddecd0e76d1c40c702dd446e1
+  field 1 order_id int nullable=true
+  field 2 customer_id int nullable=true
+  field 3 product_id int nullable=true
+  field 4 quantity int nullable=true
+  field 5 unit_price decimal(10,2) nullable=true
+  field 6 total_amount decimal(10,2) nullable=true
+  field 7 status string nullable=true
+  field 8 payment_method string nullable=true
+  field 9 is_gift boolean nullable=true
+  field 10 order_ts timestamp nullable=true
+  field 11 updated_ts timestamp nullable=true
+  field 12 prev_status string nullable=true
+  field 13 status_transition string nullable=true
+  field 14 status_dwell_sec decimal(18,6) nullable=true
+  field 15 order_date date nullable=true
+  field 16 is_final_status boolean nullable=true
+  field 17 is_amount_ok boolean nullable=true
+  field 18 cdc_op string nullable=true
+  field 19 cdc_is_snapshot boolean nullable=true
+  field 20 cdc_is_delete boolean nullable=true
+  field 21 cdc_source_ts timestamp nullable=true
+  field 22 cdc_ts timestamp nullable=true
+  field 23 cdc_ts_us bigint nullable=true
+  field 24 cdc_ts_ns bigint nullable=true
+  field 25 cdc_lsn bigint nullable=true
+  field 26 cdc_tx_id bigint nullable=true
+  field 27 cdc_table string nullable=true
+  field 28 kafka_topic string nullable=true
+  field 29 kafka_partition int nullable=true
+  field 30 kafka_offset bigint nullable=true
+  field 31 kafka_ts timestamp nullable=true
+  field 32 kafka_key_schema_id int nullable=true
+  field 33 kafka_value_schema_id int nullable=true
+  field 34 ingest_ts timestamp nullable=true
+  field 35 ingest_batch_id bigint nullable=true
+  field 36 before struct<order_id:int,customer_id:int,product_id:int,quantity:int,unit_price:string,total_amount:string,status:string,payment_method:string,is_gift:boolean,order_ts:string,updated_ts:string> nullable=true
+  field 37 after struct<order_id:int,customer_id:int,product_id:int,quantity:int,unit_price:string,total_amount:string,status:string,payment_method:string,is_gift:boolean,order_ts:string,updated_ts:string> nullable=true
+  field 38 cdc_source struct<version:string,connector:string,name:string,ts_ms:bigint,snapshot:string,db:string,sequence:string,ts_us:bigint,ts_ns:bigint,schema:string,table:string,txId:bigint,lsn:bigint,xmin:bigint> nullable=true
+  field 39 cdc_transaction struct<id:string,total_order:bigint,data_collection_order:bigint> nullable=true
+  field 40 ingest_date date nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"order_id","nullable":true,"type":"integer"},{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"quantity","nullable":true,"type":"integer"},{"metadata":{},"name":"unit_price","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"total_amount","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"status","nullable":true,"type":"string"},{"metadata":{},"name":"payment_method","nullable":true,"type":"string"},{"metadata":{},"name":"is_gift","nullable":true,"type":"boolean"},{"metadata":{},"name":"order_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"updated_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"prev_status","nullable":true,"type":"string"},{"metadata":{},"name":"status_transition","nullable":true,"type":"string"},{"metadata":{},"name":"status_dwell_sec","nullable":true,"type":"decimal(18,6)"},{"metadata":{},"name":"order_date","nullable":true,"type":"date"},{"metadata":{},"name":"is_final_status","nullable":true,"type":"boolean"},{"metadata":{},"name":"is_amount_ok","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_op","nullable":true,"type":"string"},{"metadata":{},"name":"cdc_is_snapshot","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_is_delete","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_source_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_ts_us","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_ts_ns","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_tx_id","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_table","nullable":true,"type":"string"},{"metadata":{},"name":"kafka_topic","nullable":true,"type":"string"},{"metadata":{},"name":"kafka_partition","nullable":true,"type":"integer"},{"metadata":{},"name":"kafka_offset","nullable":true,"type":"long"},{"metadata":{},"name":"kafka_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"kafka_key_schema_id","nullable":true,"type":"integer"},{"metadata":{},"name":"kafka_value_schema_id","nullable":true,"type":"integer"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"},{"metadata":{},"name":"before","nullable":true,"type":{"fields":[{"metadata":{},"name":"order_id","nullable":true,"type":"integer"},{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"quantity","nullable":true,"type":"integer"},{"metadata":{},"name":"unit_price","nullable":true,"type":"string"},{"metadata":{},"name":"total_amount","nullable":true,"type":"string"},{"metadata":{},"name":"status","nullable":true,"type":"string"},{"metadata":{},"name":"payment_method","nullable":true,"type":"string"},{"metadata":{},"name":"is_gift","nullable":true,"type":"boolean"},{"metadata":{},"name":"order_ts","nullable":true,"type":"string"},{"metadata":{},"name":"updated_ts","nullable":true,"type":"string"}],"type":"struct"}},{"metadata":{},"name":"after","nullable":true,"type":{"fields":[{"metadata":{},"name":"order_id","nullable":true,"type":"integer"},{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"quantity","nullable":true,"type":"integer"},{"metadata":{},"name":"unit_price","nullable":true,"type":"string"},{"metadata":{},"name":"total_amount","nullable":true,"type":"string"},{"metadata":{},"name":"status","nullable":true,"type":"string"},{"metadata":{},"name":"payment_method","nullable":true,"type":"string"},{"metadata":{},"name":"is_gift","nullable":true,"type":"boolean"},{"metadata":{},"name":"order_ts","nullable":true,"type":"string"},{"metadata":{},"name":"updated_ts","nullable":true,"type":"string"}],"type":"struct"}},{"metadata":{},"name":"cdc_source","nullable":true,"type":{"fields":[{"metadata":{},"name":"version","nullable":true,"type":"string"},{"metadata":{},"name":"connector","nullable":true,"type":"string"},{"metadata":{},"name":"name","nullable":true,"type":"string"},{"metadata":{},"name":"ts_ms","nullable":true,"type":"long"},{"metadata":{},"name":"snapshot","nullable":true,"type":"string"},{"metadata":{},"name":"db","nullable":true,"type":"string"},{"metadata":{},"name":"sequence","nullable":true,"type":"string"},{"metadata":{},"name":"ts_us","nullable":true,"type":"long"},{"metadata":{},"name":"ts_ns","nullable":true,"type":"long"},{"metadata":{},"name":"schema","nullable":true,"type":"string"},{"metadata":{},"name":"table","nullable":true,"type":"string"},{"metadata":{},"name":"txId","nullable":true,"type":"long"},{"metadata":{},"name":"lsn","nullable":true,"type":"long"},{"metadata":{},"name":"xmin","nullable":true,"type":"long"}],"type":"struct"}},{"metadata":{},"name":"cdc_transaction","nullable":true,"type":{"fields":[{"metadata":{},"name":"id","nullable":true,"type":"string"},{"metadata":{},"name":"total_order","nullable":true,"type":"long"},{"metadata":{},"name":"data_collection_order","nullable":true,"type":"long"}],"type":"struct"}},{"metadata":{},"name":"ingest_date","nullable":true,"type":"date"}],"type":"struct"}
+table silver/customers
+  status present
+  location <lake>/silver/customers
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 afa5d22c2b9537a1397d7825fa48516858a37ec7797a1cfe31d4d899c05a8dc2
+  field 1 customer_id int nullable=true
+  field 2 first_name string nullable=true
+  field 3 last_name string nullable=true
+  field 4 email string nullable=true
+  field 5 city string nullable=true
+  field 6 country string nullable=true
+  field 7 is_active boolean nullable=true
+  field 8 signup_ts timestamp nullable=true
+  field 9 cdc_op string nullable=true
+  field 10 cdc_is_snapshot boolean nullable=true
+  field 11 cdc_lsn bigint nullable=true
+  field 12 cdc_source_ts timestamp nullable=true
+  field 13 kafka_offset bigint nullable=true
+  field 14 ingest_ts timestamp nullable=true
+  field 15 ingest_batch_id bigint nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"first_name","nullable":true,"type":"string"},{"metadata":{},"name":"last_name","nullable":true,"type":"string"},{"metadata":{},"name":"email","nullable":true,"type":"string"},{"metadata":{},"name":"city","nullable":true,"type":"string"},{"metadata":{},"name":"country","nullable":true,"type":"string"},{"metadata":{},"name":"is_active","nullable":true,"type":"boolean"},{"metadata":{},"name":"signup_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_op","nullable":true,"type":"string"},{"metadata":{},"name":"cdc_is_snapshot","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_source_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"kafka_offset","nullable":true,"type":"long"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"}],"type":"struct"}
+table silver/products
+  status present
+  location <lake>/silver/products
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 3c2b247f5b3ddd40317d3234c7c44b97558f0b391f6e2bca204e0c8782404619
+  field 1 product_id int nullable=true
+  field 2 sku string nullable=true
+  field 3 product_name string nullable=true
+  field 4 category string nullable=true
+  field 5 unit_price decimal(10,2) nullable=true
+  field 6 weight_kg decimal(10,3) nullable=true
+  field 7 stock_qty int nullable=true
+  field 8 is_available boolean nullable=true
+  field 9 created_ts timestamp nullable=true
+  field 10 cdc_op string nullable=true
+  field 11 cdc_is_snapshot boolean nullable=true
+  field 12 cdc_lsn bigint nullable=true
+  field 13 cdc_source_ts timestamp nullable=true
+  field 14 kafka_offset bigint nullable=true
+  field 15 ingest_ts timestamp nullable=true
+  field 16 ingest_batch_id bigint nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"sku","nullable":true,"type":"string"},{"metadata":{},"name":"product_name","nullable":true,"type":"string"},{"metadata":{},"name":"category","nullable":true,"type":"string"},{"metadata":{},"name":"unit_price","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"weight_kg","nullable":true,"type":"decimal(10,3)"},{"metadata":{},"name":"stock_qty","nullable":true,"type":"integer"},{"metadata":{},"name":"is_available","nullable":true,"type":"boolean"},{"metadata":{},"name":"created_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"cdc_op","nullable":true,"type":"string"},{"metadata":{},"name":"cdc_is_snapshot","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_source_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"kafka_offset","nullable":true,"type":"long"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"}],"type":"struct"}
+table silver/orders
+  status present
+  location <lake>/silver/orders
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 67906225b6ee407670d498cb4fc226c5faf518fcb660767d02923a716a3b1080
+  field 1 order_id int nullable=true
+  field 2 customer_id int nullable=true
+  field 3 product_id int nullable=true
+  field 4 quantity int nullable=true
+  field 5 unit_price decimal(10,2) nullable=true
+  field 6 total_amount decimal(10,2) nullable=true
+  field 7 status string nullable=true
+  field 8 payment_method string nullable=true
+  field 9 is_gift boolean nullable=true
+  field 10 order_ts timestamp nullable=true
+  field 11 updated_ts timestamp nullable=true
+  field 12 order_date date nullable=true
+  field 13 is_final_status boolean nullable=true
+  field 14 cdc_op string nullable=true
+  field 15 cdc_is_snapshot boolean nullable=true
+  field 16 cdc_lsn bigint nullable=true
+  field 17 cdc_source_ts timestamp nullable=true
+  field 18 kafka_offset bigint nullable=true
+  field 19 ingest_ts timestamp nullable=true
+  field 20 ingest_batch_id bigint nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"order_id","nullable":true,"type":"integer"},{"metadata":{},"name":"customer_id","nullable":true,"type":"integer"},{"metadata":{},"name":"product_id","nullable":true,"type":"integer"},{"metadata":{},"name":"quantity","nullable":true,"type":"integer"},{"metadata":{},"name":"unit_price","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"total_amount","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"status","nullable":true,"type":"string"},{"metadata":{},"name":"payment_method","nullable":true,"type":"string"},{"metadata":{},"name":"is_gift","nullable":true,"type":"boolean"},{"metadata":{},"name":"order_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"updated_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"order_date","nullable":true,"type":"date"},{"metadata":{},"name":"is_final_status","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_op","nullable":true,"type":"string"},{"metadata":{},"name":"cdc_is_snapshot","nullable":true,"type":"boolean"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"},{"metadata":{},"name":"cdc_source_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"kafka_offset","nullable":true,"type":"long"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"}],"type":"struct"}
+table gold/dim_customer
+  status present
+  location <lake>/gold/dim_customer
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 7189b2fcf31dcb4bf8a0e35aeb8f82223999c348d8e27772c5ecb5df77d94564
+  field 1 customer_key int nullable=true
+  field 2 customer_name string nullable=true
+  field 3 city string nullable=true
+  field 4 country string nullable=true
+  field 5 is_active boolean nullable=true
+  field 6 signup_date date nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"customer_key","nullable":true,"type":"integer"},{"metadata":{},"name":"customer_name","nullable":true,"type":"string"},{"metadata":{},"name":"city","nullable":true,"type":"string"},{"metadata":{},"name":"country","nullable":true,"type":"string"},{"metadata":{},"name":"is_active","nullable":true,"type":"boolean"},{"metadata":{},"name":"signup_date","nullable":true,"type":"date"}],"type":"struct"}
+table gold/dim_product
+  status present
+  location <lake>/gold/dim_product
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 41b97bc6531860075a7b368fbbfc1677a83ffaf93b6e156f95e07b5795147cc9
+  field 1 product_key int nullable=true
+  field 2 sku string nullable=true
+  field 3 product_name string nullable=true
+  field 4 category string nullable=true
+  field 5 list_price decimal(10,2) nullable=true
+  field 6 weight_kg decimal(10,3) nullable=true
+  field 7 is_available boolean nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"product_key","nullable":true,"type":"integer"},{"metadata":{},"name":"sku","nullable":true,"type":"string"},{"metadata":{},"name":"product_name","nullable":true,"type":"string"},{"metadata":{},"name":"category","nullable":true,"type":"string"},{"metadata":{},"name":"list_price","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"weight_kg","nullable":true,"type":"decimal(10,3)"},{"metadata":{},"name":"is_available","nullable":true,"type":"boolean"}],"type":"struct"}
+table gold/dim_date
+  status present
+  location <lake>/gold/dim_date
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 86b20f9452b9f31224740bd344aa6acd390935cc8a03c6e46dc1b2dc78ac33b6
+  field 1 date_key int nullable=true
+  field 2 calendar_date date nullable=true
+  field 3 year int nullable=true
+  field 4 quarter int nullable=true
+  field 5 month int nullable=true
+  field 6 day int nullable=true
+  field 7 day_of_week int nullable=true
+  field 8 is_weekend boolean nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"date_key","nullable":true,"type":"integer"},{"metadata":{},"name":"calendar_date","nullable":true,"type":"date"},{"metadata":{},"name":"year","nullable":true,"type":"integer"},{"metadata":{},"name":"quarter","nullable":true,"type":"integer"},{"metadata":{},"name":"month","nullable":true,"type":"integer"},{"metadata":{},"name":"day","nullable":true,"type":"integer"},{"metadata":{},"name":"day_of_week","nullable":true,"type":"integer"},{"metadata":{},"name":"is_weekend","nullable":true,"type":"boolean"}],"type":"struct"}
+table gold/fact_orders
+  status present
+  location <lake>/gold/fact_orders
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 d3688849b4af6c1383c59c6313fea28f0a851622d93a7a68cc73c3f597fffd79
+  field 1 order_id int nullable=true
+  field 2 customer_key int nullable=true
+  field 3 product_key int nullable=true
+  field 4 order_date_key int nullable=true
+  field 5 order_ts timestamp nullable=true
+  field 6 status_ts timestamp nullable=true
+  field 7 status string nullable=true
+  field 8 payment_method string nullable=true
+  field 9 is_gift boolean nullable=true
+  field 10 is_cancelled boolean nullable=true
+  field 11 is_purged boolean nullable=true
+  field 12 quantity int nullable=true
+  field 13 unit_price decimal(10,2) nullable=true
+  field 14 total_amount decimal(10,2) nullable=true
+  field 15 revenue_amount decimal(10,2) nullable=true
+  field 16 cdc_lsn bigint nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"order_id","nullable":true,"type":"integer"},{"metadata":{},"name":"customer_key","nullable":true,"type":"integer"},{"metadata":{},"name":"product_key","nullable":true,"type":"integer"},{"metadata":{},"name":"order_date_key","nullable":true,"type":"integer"},{"metadata":{},"name":"order_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"status_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"status","nullable":true,"type":"string"},{"metadata":{},"name":"payment_method","nullable":true,"type":"string"},{"metadata":{},"name":"is_gift","nullable":true,"type":"boolean"},{"metadata":{},"name":"is_cancelled","nullable":true,"type":"boolean"},{"metadata":{},"name":"is_purged","nullable":true,"type":"boolean"},{"metadata":{},"name":"quantity","nullable":true,"type":"integer"},{"metadata":{},"name":"unit_price","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"total_amount","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"revenue_amount","nullable":true,"type":"decimal(10,2)"},{"metadata":{},"name":"cdc_lsn","nullable":true,"type":"long"}],"type":"struct"}
+table gold/agg_daily_sales
+  status present
+  location <lake>/gold/agg_daily_sales
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 e920acf4ea56f32beaa5ed2dd4ffafbf327b6962f4a0f641e616a7caecb3b089
+  field 1 order_date_key int nullable=true
+  field 2 orders_cnt bigint nullable=true
+  field 3 cancelled_cnt bigint nullable=true
+  field 4 cancellation_rate decimal(5,4) nullable=true
+  field 5 revenue_amount decimal(20,2) nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"order_date_key","nullable":true,"type":"integer"},{"metadata":{},"name":"orders_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"cancelled_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"cancellation_rate","nullable":true,"type":"decimal(5,4)"},{"metadata":{},"name":"revenue_amount","nullable":true,"type":"decimal(20,2)"}],"type":"struct"}
+table gold/agg_order_flow_1m
+  status present
+  location <lake>/gold/agg_order_flow_1m
+  format "delta"
+  partitionColumns []
+  clusteringColumns []
+  properties {}
+  minReaderVersion 1
+  minWriterVersion 2
+  tableFeatures ["appendOnly", "invariants"]
+  schema_sha256 f8bfc49e1691a57a932305e0cf465323955555195aef044c3c08bca95aca408b
+  field 1 window_start timestamp nullable=true
+  field 2 window_end timestamp nullable=true
+  field 3 new_orders_cnt bigint nullable=true
+  field 4 new_orders_amount decimal(20,2) nullable=true
+  field 5 to_paid_cnt bigint nullable=true
+  field 6 to_shipped_cnt bigint nullable=true
+  field 7 to_delivered_cnt bigint nullable=true
+  field 8 to_cancelled_cnt bigint nullable=true
+  field 9 purged_cnt bigint nullable=true
+  field 10 events_cnt bigint nullable=true
+  field 11 ingest_ts timestamp nullable=true
+  field 12 ingest_batch_id bigint nullable=true
+  schema_json {"fields":[{"metadata":{},"name":"window_start","nullable":true,"type":"timestamp"},{"metadata":{},"name":"window_end","nullable":true,"type":"timestamp"},{"metadata":{},"name":"new_orders_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"new_orders_amount","nullable":true,"type":"decimal(20,2)"},{"metadata":{},"name":"to_paid_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"to_shipped_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"to_delivered_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"to_cancelled_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"purged_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"events_cnt","nullable":true,"type":"long"},{"metadata":{},"name":"ingest_ts","nullable":true,"type":"timestamp"},{"metadata":{},"name":"ingest_batch_id","nullable":true,"type":"long"}],"type":"struct"}
+table bronze/quarantine/customers
+  status absent (created only on demand)
+table bronze/quarantine/products
+  status absent (created only on demand)
+table bronze/quarantine/orders
+  status absent (created only on demand)

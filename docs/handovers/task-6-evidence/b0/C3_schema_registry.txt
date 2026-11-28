@@ -1,0 +1,67 @@
+# C3 Schema Registry: subjects, version lists, compatibility, version-1 schema (sha256 of the raw text + Avro Parsing Canonical Form). No schema ids
+global_compatibility BACKWARD
+subject_count 8
+subject __debezium-heartbeat.shop-key
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 c39fc7ab0312be0315954b77cb57996da88db433ee62c4f1c701be336aa5a13b
+  v1_canonical_sha256 2a12e32a0a98d117f83b36919a43246288cf100530aed5e3e52e78a7d6bc7d5c
+  v1_canonical {"name":"io.debezium.connector.common.ServerNameKey","type":"record","fields":[{"name":"serverName","type":"string"}]}
+subject __debezium-heartbeat.shop-value
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 06e9d6ac64e3d86e8255ff19fe2347883a39e0c145d7d553876bb486197be22f
+  v1_canonical_sha256 6819fea57d27079ae98482e8dbb6a412a2ff127a65dd2210bd0b27118c6b62e2
+  v1_canonical {"name":"io.debezium.connector.common.Heartbeat","type":"record","fields":[{"name":"ts_ms","type":"long"}]}
+subject shop.public.customers-key
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 091f3b13d217278149b94bd823f22c14d2bc6560df1d8a8e23235a3c7d407fe5
+  v1_canonical_sha256 183b9d9242f348cc0a7d6c61d02bff9b2197c915e96c4749c3ae589a58dfc142
+  v1_canonical {"name":"shop.public.customers.Key","type":"record","fields":[{"name":"customer_id","type":"int"}]}
+subject shop.public.customers-value
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 b469dc9d287025f76f0057cc30f2a1d03df40298c2eef36c566d441f43184150
+  v1_canonical_sha256 21f694921d0458f7d6bbb37b7e8a2e80db1d4c0088c75bd9641443f8002f8af8
+  v1_canonical {"name":"shop.public.customers.Envelope","type":"record","fields":[{"name":"before","type":["null",{"name":"shop.public.customers.Value","type":"record","fields":[{"name":"customer_id","type":"int"},{"name":"first_name","type":"string"},{"name":"last_name","type":"string"},{"name":"email","type":"string"},{"name":"city","type":["null","string"]},{"name":"country","type":"string"},{"name":"is_active","type":"boolean"},{"name":"signup_ts","type":"string"}]}]},{"name":"after","type":["null","shop.public.customers.Value"]},{"name":"source","type":{"name":"io.debezium.connector.postgresql.Source","type":"record","fields":[{"name":"version","type":"string"},{"name":"connector","type":"string"},{"name":"name","type":"string"},{"name":"ts_ms","type":"long"},{"name":"snapshot","type":["string","null"]},{"name":"db","type":"string"},{"name":"sequence","type":["null","string"]},{"name":"ts_us","type":["null","long"]},{"name":"ts_ns","type":["null","long"]},{"name":"schema","type":"string"},{"name":"table","type":"string"},{"name":"txId","type":["null","long"]},{"name":"lsn","type":["null","long"]},{"name":"xmin","type":["null","long"]}]}},{"name":"transaction","type":["null",{"name":"event.block","type":"record","fields":[{"name":"id","type":"string"},{"name":"total_order","type":"long"},{"name":"data_collection_order","type":"long"}]}]},{"name":"op","type":"string"},{"name":"ts_ms","type":["null","long"]},{"name":"ts_us","type":["null","long"]},{"name":"ts_ns","type":["null","long"]}]}
+subject shop.public.orders-key
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 c40f011c6295b1d95cdba24fa0645b6f0e862e814de784a67593f19b1dd7adb3
+  v1_canonical_sha256 56d4d631d104241fb4a33575ed959e956ce7ffadb4f941eaa9ba89b7bd9e87d7
+  v1_canonical {"name":"shop.public.orders.Key","type":"record","fields":[{"name":"order_id","type":"int"}]}
+subject shop.public.orders-value
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 69d2edc26acb141c1696847b38c31c9d0b302114d91eac46d1f3fa28a3e25bee
+  v1_canonical_sha256 4c44df70c7db853664b61cb6e502101ff466c19e6d487ee439543bc6ebc1c461
+  v1_canonical {"name":"shop.public.orders.Envelope","type":"record","fields":[{"name":"before","type":["null",{"name":"shop.public.orders.Value","type":"record","fields":[{"name":"order_id","type":"int"},{"name":"customer_id","type":"int"},{"name":"product_id","type":"int"},{"name":"quantity","type":"int"},{"name":"unit_price","type":"string"},{"name":"total_amount","type":"string"},{"name":"status","type":"string"},{"name":"payment_method","type":"string"},{"name":"is_gift","type":"boolean"},{"name":"order_ts","type":"string"},{"name":"updated_ts","type":"string"}]}]},{"name":"after","type":["null","shop.public.orders.Value"]},{"name":"source","type":{"name":"io.debezium.connector.postgresql.Source","type":"record","fields":[{"name":"version","type":"string"},{"name":"connector","type":"string"},{"name":"name","type":"string"},{"name":"ts_ms","type":"long"},{"name":"snapshot","type":["string","null"]},{"name":"db","type":"string"},{"name":"sequence","type":["null","string"]},{"name":"ts_us","type":["null","long"]},{"name":"ts_ns","type":["null","long"]},{"name":"schema","type":"string"},{"name":"table","type":"string"},{"name":"txId","type":["null","long"]},{"name":"lsn","type":["null","long"]},{"name":"xmin","type":["null","long"]}]}},{"name":"transaction","type":["null",{"name":"event.block","type":"record","fields":[{"name":"id","type":"string"},{"name":"total_order","type":"long"},{"name":"data_collection_order","type":"long"}]}]},{"name":"op","type":"string"},{"name":"ts_ms","type":["null","long"]},{"name":"ts_us","type":["null","long"]},{"name":"ts_ns","type":["null","long"]}]}
+subject shop.public.products-key
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 59fb4bfd8d7080067bd9eee4003c71698f165bf3c3640a1be6ea9fc8d8d8f3cf
+  v1_canonical_sha256 54d627a77c2cd27cef180a882b450b551dd21717ef7088c793563f7a1e623747
+  v1_canonical {"name":"shop.public.products.Key","type":"record","fields":[{"name":"product_id","type":"int"}]}
+subject shop.public.products-value
+  versions [1]
+  compatibility (unset, global applies)
+  v1_schema_type AVRO
+  v1_references []
+  v1_raw_sha256 60106b4651e575c53035e4717bd72d04d09acbcf402d833dcf12dd54ce48c0b3
+  v1_canonical_sha256 8d618c9c3daa9b68ae97fb8a41b8dd9d361ce5c6121bcbabdf3ea2513b78d41d
+  v1_canonical {"name":"shop.public.products.Envelope","type":"record","fields":[{"name":"before","type":["null",{"name":"shop.public.products.Value","type":"record","fields":[{"name":"product_id","type":"int"},{"name":"sku","type":"string"},{"name":"product_name","type":"string"},{"name":"category","type":"string"},{"name":"unit_price","type":"string"},{"name":"weight_kg","type":"string"},{"name":"stock_qty","type":"int"},{"name":"is_available","type":"boolean"},{"name":"created_ts","type":"string"}]}]},{"name":"after","type":["null","shop.public.products.Value"]},{"name":"source","type":{"name":"io.debezium.connector.postgresql.Source","type":"record","fields":[{"name":"version","type":"string"},{"name":"connector","type":"string"},{"name":"name","type":"string"},{"name":"ts_ms","type":"long"},{"name":"snapshot","type":["string","null"]},{"name":"db","type":"string"},{"name":"sequence","type":["null","string"]},{"name":"ts_us","type":["null","long"]},{"name":"ts_ns","type":["null","long"]},{"name":"schema","type":"string"},{"name":"table","type":"string"},{"name":"txId","type":["null","long"]},{"name":"lsn","type":["null","long"]},{"name":"xmin","type":["null","long"]}]}},{"name":"transaction","type":["null",{"name":"event.block","type":"record","fields":[{"name":"id","type":"string"},{"name":"total_order","type":"long"},{"name":"data_collection_order","type":"long"}]}]},{"name":"op","type":"string"},{"name":"ts_ms","type":["null","long"]},{"name":"ts_us","type":["null","long"]},{"name":"ts_ns","type":["null","long"]}]}
