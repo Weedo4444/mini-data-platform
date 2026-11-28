@@ -150,7 +150,7 @@ docker compose logs simulator | grep -i loaded     # loaded 60 / 40 / 120 rows i
 make psql                                          # interactive psql inside the container
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SHOW wal_level"'   # logical
 docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT max(order_id) FROM orders"'  # grows over time
-docker compose logs connect-init | tail -3         # "HTTP 201 (created)" (later runs: "PUT skipped") ... "are RUNNING"
+docker compose logs connect-init | tail -4         # "HTTP 201 (created)" (later runs: "PUT skipped") ... "are RUNNING"
 make cdc-status                                    # connector + task RUNNING
 make topics                                        # shop.public.customers / products / orders, __debezium-heartbeat.shop, _connect-*, _schemas
 make subjects                                      # shop.public.<table>-key / -value (+ __debezium-heartbeat.shop-key / -value)

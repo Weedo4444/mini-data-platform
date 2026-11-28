@@ -862,7 +862,8 @@ ac1_bad=$(printf '%s\n' "$ac1_images" | grep -ciE ':latest|bitnami')
 ac1_minio_img=$(printf '%s\n' "$ac1_images" | grep -i minio | sort -u | tr '\n' ' ')
 ac1_srv=$($COMPOSE run --rm --no-deps -T --entrypoint minio minio --version 2>/dev/null | head -n 1)
 ac1_cli=$($COMPOSE run --rm --no-deps -T --entrypoint mc minio --version 2>/dev/null | head -n 1)
-ac1_init=$($COMPOSE logs --no-log-prefix minio-init 2>/dev/null | tail -n 1)
+# The access key counts as a secret since Task 6 B1 (random keys), so it is masked before it can reach the PASS line.
+ac1_init=$($COMPOSE logs --no-log-prefix minio-init 2>/dev/null | tail -n 1 | sed -E 's/spark_user=[^ ]+/spark_user=<masked>/')
 ac1_ls=$(MC ls local/ 2>/dev/null | awk '{print $NF}' | tr '\n' ' ')
 if [ "$ac1_ps" = "minio-init=exited//0 minio=running/healthy/0 " ] && [ "$ac1_bad" = 0 ] \
    && [ "$ac1_minio_img" = "mini-data-platform-minio:$MINIO_RELEASE " ] \

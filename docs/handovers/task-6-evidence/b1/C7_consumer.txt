@@ -1,0 +1,20 @@
+# C7 consumer: runtime code in the running consumer container, effective contract settings, installed packages
+# behavioural proof (render format, PII masking): make consumer-test + smoke T3 at release (D1)
+code __init__.py cb31198a8aa3ffa1e5c857ad525531691d619d6621ef957f44b46cfaf599c81e
+code __main__.py d3a4ab3d18e93d8d5c136ff08460b1ab3310173d9084f54116d6077785b931a0
+code app.py 9973880e97bdf993a8348e7a57335777914a0cb9c947ed0377ef006eead32b7d
+code config.py 40841e7fda36bf56d2017f71357c9d94b265526dbafe9ec5ff8fffbd01af4fee
+code decode.py c568162415d0dc0f249abc990d36050aa4d56b1a9ed351c146e0ced284eee3f4
+code processor.py 7568ca0a200127fe2d1b177197cfe68d83f7effe56bde5361335155655a8d028
+code registry.py 05a24bf382cecbad97da1eb2e2179439ca46711376ccafca307cf86700b66266
+code render.py aa03797676bfeb28bdef1c58d362b8ab307cadd1a1752d561d9ab9fdcb7d8b19
+code requirements.txt 406dcccb39d240e6e1ea26d7d2b7af5890fafa58ab961a2a37d82db4ce45e973
+code wire.py d1fc2010c9507501f8809f35f53c4d2cea54e2a8dfbdd33a395cc6ed749bf784
+env CONSUMER_MASK_PII=<code default>
+env CONSUMER_TOPIC_PATTERN=<code default>
+package confluent-kafka==2.16.2
+package fastavro==1.13.1
+package packaging==26.4
+package pip==24.0
+package setuptools==79.0.1
+package wheel==0.46.3
