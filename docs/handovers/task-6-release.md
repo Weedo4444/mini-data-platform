@@ -3,9 +3,9 @@
 | | |
 |---|---|
 | Author | `devops-engineer`, 2026-11-28 |
-| Branch | `task-6-automation-reliability`. Phase 1 ran at ea89463. The phase-1 evidence, the F1 smoke-test mask and the README `tail -4` fix were committed by the orchestrator in 45257ca. Phase 2 ran on 45257ca plus the uncommitted files listed under "Changes" |
+| Branch | `task-6-automation-reliability`. Phase 1 ran at ea89463. The phase-1 evidence, the F1 smoke-test mask and the README `tail -4` fix were committed by the orchestrator in 45257ca. Phase 2 ran on 45257ca plus the uncommitted files listed under "Changes". The F5 fix is af8dbc9; the AC6 re-run (§8a) ran on af8dbc9 |
 | Review | round 1 **APPROVE**, 0 blocking (`docs/handovers/task-6-review.md`) |
-| Verdict | **NOT READY TO MERGE: AC6 FAILED.** After the Head of Data's Docker daemon restart (T0 17:19:29Z), `spark` stayed `Exited (1)` and needed a manual `docker compose start spark` at T0+357 s (root cause and options below). Every other release item passed: fresh-clone deploy (AC3/AC4), B0 = B1 fingerprints (AC15), no dangling volumes (AC2), the AC19 tests with the stack stopped, the AC18 scan, N3, and `make test` ALL PASS twice (38/38: before the restart, and after it once Spark was restarted). AC16 (CI) is pending the PR. The README "Task 6" box is **not ticked** until AC6 passes |
+| Verdict | **READY TO MERGE (release PASS), with AC16 (CI) pending until the PR exists.** The first AC6 run failed (F5: after the daemon restart at 17:19:29Z `spark` stayed `Exited (1)`, §8). The fix in af8dbc9 (ADR 0006 R3: every `stop_grace_period` ≤ 35 s, `make check` rule) was re-tested per ADR 0006 R4 with two daemon restarts (§8a): both stopped in < 45 s with no abort, all 10 long-running services came back healthy with no command typed, and `make test` was ALL PASS 38/38 afterwards. Every other release item passed: fresh-clone deploy (AC3/AC4), B0 = B1 fingerprints (AC15), no dangling volumes (AC2), the AC19 tests with the stack stopped, the AC18 scan, N3. The README "Task 6" box is ticked. One recorded deviation: the R-A precondition "≥ 5 min healthy" was met by 8 services but not by spark/gold (§8a) |
 | Stack state at handover | RUNNING, all 10 long-running services healthy, both one-shots `Exited (0)`, connector + task `RUNNING`, `make status` rc 0 |
 
 ## Environment
@@ -28,6 +28,11 @@ Times are UTC. Scratch evidence was kept in the session scratchpad (`…/scratch
   `ac10-logconfig.txt`, `ac11-disk.txt`.
 - No code, compose or Makefile change in phase 2. The F1 fix (`infra/smoke_test.sh` T5-AC1 masks `spark_user=`) was
   made by the orchestrator in 45257ca.
+- F5 fix (af8dbc9, ADR 0006 R3): `docker-compose.yml` spark `stop_grace_period` 35 s, gold 30 s; `infra/compose_check.py`
+  rule `stop_grace_period ≤ 35 s`; README cause paragraph, recovery command and optional systemd drop-in.
+- Release closure (this commit): AC6 re-run evidence `ac6/rerun-A-journal.txt`, `ac6/rerun-B-journal.txt`,
+  `ac6/rerun-make-test.txt`; §8a below; README AC6 "open"/workaround wording removed and the Task 6 box ticked;
+  ADR 0006 addendum line "R4 re-run passed".
 
 ## 1. Fresh clone + `make env` + cold `up` (AC3, AC4, AC12)
 
@@ -228,6 +233,42 @@ can trigger it while a batch waits on Kafka.
 In all cases, re-run AC6 with one restart from a steady state and with Spark in catch-up (restart again ≈ 30 s after the
 first).
 
+Decision: ADR 0006 release addendum, PO approved R-Q1 = (a) and R-Q2 = accept; implemented in af8dbc9. Re-run: §8a.
+
+## 8a. AC6 re-run (ADR 0006 R4): **PASS**
+Setup: af8dbc9 deployed with `docker compose up -d` (spark and gold recreated at ≈ 20:27:40Z; the one-shots re-ran
+idempotently at 20:27:37Z, exit 0). Every `StopTimeout` ≤ 35 (spark 35, gold 30). `make check` rc 0. The Head of Data
+ran `sudo systemctl restart docker` twice; the orchestrator polled read-only and saved the docker journal of each
+restart (`ac6/rerun-A-journal.txt`, `ac6/rerun-B-journal.txt`; journal times are local, UTC+1).
+
+| Item | R-A (steady state) | R-B (Spark catch-up, the F5 scenario) |
+|---|---|---|
+| Trigger | T0 ≈ 20:29:03Z | script restarted spark, `queries started` 20:36:53Z; daemon restart T0 20:37:24Z (+31 s) |
+| `Stopping docker.service` → `Daemon shutdown complete` / `Stopped` | 20:29:03 → 20:29:39 = **36 s** (< 45) | 20:37:25 → 20:37:55.5 = **30.3 s** (< 45) |
+| `stop-sigterm timed out` / `Aborting` | none | none |
+| Spark exit at the stop | `stop requested (SIGTERM), draining 5 queries` 20:29:04Z, no clean stop; dockerd `failed to exit within 35s of signal 15 - using the force` at 20:29:38Z for c940581… (= spark) → **SIGKILL at 35 s (exit 137)**, the case accepted in R-Q2 | `stop requested (SIGTERM)` 20:37:25.666Z, `stopped cleanly` 20:37:25.678Z → **graceful, exit 0** (12 ms) |
+| Other forced stops (expected, ≤ 30 s budgets) | 858107… after 15 s, postgres (signal 2) and 954a4e… after 30 s | 858107… after 15 s, 954a4e… and postgres (signal 2) after 30 s |
+| New dockerd: `Restoring containers: start.` → `Loading containers: done.` | PID 70849, 20:29:39.28 → 20:29:41.46; **no** `stopping restart-manager` in between | PID 98291, 20:37:55.60 → 20:37:57.45; **no** `stopping restart-manager` in between |
+| All 10 long-running `StartedAt` > T0 | yes, all 20:29:40Z | yes, all 20:37:56Z |
+| All `(healthy)` with no command typed | by 20:31:21Z (T0 + 2 min 18 s, ≤ 5 min) | by 20:38:23Z (T0 + 59 s); Spark `queries started` 20:38:18Z |
+| One-shots re-run | no (StartedAt 20:27:37Z unchanged, `Exited (0)`) | no (unchanged) |
+| `RestartCount` / `OOMKilled` | 0 / false for all | 0 / false for all |
+| `make status` | rc 0 | rc 0 |
+
+After R-B: `make test` rc 0, **38 PASS / 0 FAIL, `SMOKE TEST: ALL PASS`** (`ac6/rerun-make-test.txt`).
+- T5-AC7: bronze = Kafka exactly, 0 gaps, 0 duplicates (customers 497, products 476, orders 6347).
+- T5-AC9: silver = PG exactly. So the SIGKILL at R-A lost and duplicated nothing.
+- The saved evidence contains the Spark access key pattern `spark-[A-Za-z0-9]{14}` 0 times (count check).
+
+**Deviation from R4:** the precondition "the stack is ≥ 5 min healthy" was not fully met for R-A. Spark and gold had
+been recreated by the af8dbc9 deploy at ≈ 20:27:40Z, so they were only ≈ 1.5 min old at T0; the other services had been
+up ≈ 23 min. This makes R-A closer to the catch-up case than intended (it is probably why Spark's drain did not finish
+and was SIGKILLed at 35 s). It does not weaken the pass: the criterion under test is that the daemon stop stays under
+45 s even when a drain hangs, and R-A shows exactly that worst case (35 s SIGKILL, 36 s total, recovered by itself).
+R-B covered the graceful path. I did not ask for a third restart.
+
+**Result: AC6 PASS.** F5 is closed.
+
 ## 9. AC11 – disk growth (real usage)
 Raw samples: `docs/handovers/task-6-evidence/ac11-disk.txt`, every 15 min from 17:09:09Z to 18:09:21Z (3 612 s).
 Commands: `docker compose exec -T kafka du -s /var/lib/kafka/data`, `docker compose exec -T postgres du -s
@@ -267,7 +308,7 @@ growth (≈ 7–14 GiB). The README "Maintenance" table holds these figures.
 | AC3 | **PASS** | §1: fresh clone, plain `up -d`; healthy +35 s, bronze/silver +51 s, gold facts +97 s (targets ≤ 2 / 5 / 12 min); no-cache build 66 s / ≈ 604 MB; porcelain empty |
 | AC4 | **PASS** | §1 table; random keys accepted by MinIO (clone and owner, §2), count-only evidence |
 | AC5 | PASS (Build, review round 1) | `make down` 5 s, `database system is shut down`, no new snapshot; not re-run in Release |
-| AC6 | **FAIL** | §8: daemon restart at T0 left `spark` `Exited (1)`; recovered by `docker compose start spark` at T0+357 s; afterwards reconciliation exact, `make test` 38/38; `ac6/` |
+| AC6 | **PASS** (re-run) | §8a: two daemon restarts after the F5 fix (af8dbc9); stops 36 s / 30.3 s, no abort, no restart-manager stop on restore; all healthy by T0 + 2 min 18 s / T0 + 59 s with no command; `make test` 38/38, bronze = Kafka, silver = PG; `ac6/rerun-*`. First run FAILED (§8, F5) |
 | AC7 | PASS (Build, review round 1) | all 7 rows ≤ 3 min; row (2) healed by the watchdog. The Postgres-stop row was re-exercised in Release (N3, §5) |
 | AC8 | **PASS** (N3 gap closed) | §5: give-up after 3 attempts, nothing restarted while FAILED, `re-armed` 1 s after `make cdc-restart` |
 | AC9 | PASS (Build, review round 1) | Release spot checks: `make status` rc 0 on the healthy stack (§2, §8 recovery), rc 2 naming `spark` + lake lines while Spark was down (§8) |
@@ -275,9 +316,9 @@ growth (≈ 7–14 GiB). The README "Maintenance" table holds these figures.
 | AC11 | **PASS** | §9: 60 min window; per-volume growth per hour, day and week in the README "Maintenance" table; logs bounded by AC10 |
 | AC12 | **PASS** | §1: every block ran unedited; the `tail -3` mismatch was fixed (`tail -4`, 45257ca); placeholder grep empty |
 | AC13 | **PASS** | every service name ≥ 2 mentions in README; image tags as in compose (reviewed in round 1, re-checked) |
-| AC14 | **PASS** | sections present (round 1). Spot runs: the Postgres-stop row (§5), the reset row (`make clean-start`, §2) and the disk row commands (AC11 sampler) behave as written. The daemon-restart row gained the AC6 workaround |
+| AC14 | **PASS** | sections present (round 1). Spot runs: the Postgres-stop row (§5), the reset row (`make clean-start`, §2) and the disk row commands (AC11 sampler) behave as written. The daemon-restart row explains the cause and the recovery command (F5) |
 | AC15 | **PASS** | §3: `diff -r b0 b1` empty; E0 as expected; make targets rc 0; `make test` 38/38 twice; unit tests 60/48/83 |
-| AC16 | **PENDING** | CI runs on the Task 6 PR (`gh pr checks`). Static parts OK in review |
+| AC16 | **PENDING** | CI runs only once the Task 6 PR exists (`gh pr checks`); not run yet. Static parts OK in review; `make check` rc 0 locally |
 | AC17 | **PASS** | bare `make` prints the help in the fresh clone (§1); `unit-test` runs all three suites (§6) |
 | AC18 | **PASS after the F1 fix** | §7 |
 | AC19 | **PASS** | §6 |
@@ -289,13 +330,15 @@ growth (≈ 7–14 GiB). The README "Maintenance" table holds these figures.
 | F2 | `minio-init` names the Spark access key in **3** lines (`user <key> created/updated`, `policy lake-rw attached to <key>`, `ok … spark_user=<key>`), not only the `ok` line the review named | Backlog item "mask the key in the minio-init log" must cover all 3 lines (F13 froze `infra/minio/*` for Task 6). Accepted residual risk N-A6 unchanged (logs are readable by the same people as the container env) |
 | F3 | In phase 1 my own tool output showed the **fresh clone's throwaway** Spark access key once (my redaction covered only `spark_user=`) | That clone's `.env` was deleted and its stack and volumes removed (`down -v`). The value is in no file and not in the repo. The owner's keys were never displayed. Lesson: redact with a pattern for the value (`spark-[A-Za-z0-9]{14}`), not a field name |
 | F4 | The owner's `POSTGRES_PASSWORD` and `MINIO_ROOT_PASSWORD` are 24 characters long (`make env` makes 32) | Information only: set by the owner, not the placeholders (git = 0); no action |
-| F5 | **AC6**: a daemon restart can leave `spark` stopped (systemd `TimeoutStopSec=45s` < spark stop budget 60 s; §8) | **Blocking for the release**. Back to the architect (options a/b/c in §8), then re-run AC6. README documents the workaround meanwhile. Update 2026-11-28: root cause and fix in ADR 0006 release addendum; PO approved R-Q1 = (a), R-Q2 = accept; R3 implemented (spark 35 s, gold 30 s, `make check` rule ≤ 35 s); AC6 re-run (R4) pending |
+| F5 | **AC6**: a daemon restart can leave `spark` stopped (systemd `TimeoutStopSec=45s` < spark stop budget 60 s; §8) | Was blocking for the release. Back to the architect (options a/b/c in §8), then re-run AC6. README documents the workaround meanwhile. Update 2026-11-28: root cause and fix in ADR 0006 release addendum; PO approved R-Q1 = (a), R-Q2 = accept; R3 implemented (spark 35 s, gold 30 s, `make check` rule ≤ 35 s); **Closed**: fixed by af8dbc9; AC6 re-run (R4) PASS on 2026-11-28 (§8a) |
 | F6 | The Head of Data's restart ran twice (17:18:24Z and 17:19:30Z) | The second one is the announced T0 and the one evaluated. The first one (steady state) recovered by itself, unpolled |
 | F7 | After ADR 0006 R3 (spark `stop_grace_period` 60 s → 35 s, gold 40 s → 30 s) three Spark-side comments are stale: `spark/app/main.py` L31 ("a hard watchdog below compose's stop_grace_period (60 s)"), `spark/tests/test_main.py` L48 (`assertLess(SHUTDOWN_WATCHDOG_SEC, 60)  # below compose stop_grace_period`) and `spark/app/gold_service.py` L18 ("compose stop_grace_period 40 s") | **Backlog** (Head of Data, R-Q2 accepted 2026-11-28): F13 freezes `spark/` in Task 6, so fix the wording in the next task that may touch Spark code. No behaviour impact: Docker now SIGKILLs a hung drain at 35 s, before the 50 s in-app watchdog |
 
 ## Not proven
-- **AC6 recovery without a command:** not proven. It failed for Spark at T0 (F5). Restart #1 suggests a steady-state
-  restart recovers, but nobody polled it and nobody announced it.
+- **AC6 from a fully steady state** (every service ≥ 5 min old): R-A ran with spark/gold only ≈ 1.5 min old (§8a
+  deviation). Recovery without a command is proven for both a hung drain (SIGKILL at 35 s) and a graceful one.
+- **Hosts whose systemd stop timeout is shorter than 45 s** are not covered by the 35 s budget; the README optional
+  drop-in covers them.
 - A **real host reboot** was not tested (optional; the Head of Data did not run one).
 - **AC16 CI** has not run yet (needs the PR).
 - **A truly new machine:** base image pulls (≈ 10.5 GB on disk) were not measured. The base images stayed on the host
@@ -312,8 +355,8 @@ growth (≈ 7–14 GiB). The README "Maintenance" table holds these figures.
 - **Restart:**
   - Stop and start, keeping data: `make down` / `docker compose up -d`.
   - One service: `docker compose restart <svc>`.
-  - After a daemon restart or reboot: `make status` after ≈ 5 min. If it shows `spark DOWN` with `Exited (1)`, run
-    `docker compose start spark` (F5).
+  - After a daemon restart or reboot: `make status` after ≈ 5 min; everything comes back by itself (AC6, §8a). If a
+    service is still found `Exited` (e.g. a host with a shorter systemd stop timeout), run `docker compose up -d`.
 - **Logs:**
   - `make logs SVC=<svc>`; `json-file`, 10 MB × 3 per container; `docker compose logs --since 10m <svc>`.
   - Connector: `make cdc-status`, `docker compose logs cdc-watchdog`.

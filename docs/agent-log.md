@@ -694,3 +694,19 @@ Format:
 - What went wrong: nothing; noted that the finding text contains a comma, so it reads as two items in the
   comma-joined `MISSING` list (cosmetic, message kept as the ADR specifies).
 - Handover to: Head of Data for the AC6 re-run (ADR 0006 R4, `sudo systemctl restart docker`); devops-engineer records.
+
+## 2026-11-28 – devops-engineer – Task 6 Release closure: AC6 re-run (ADR 0006 R4) recorded, AC6 PASS, F5 closed
+- Done:
+  - Checked the orchestrator's evidence against the journals before writing: R-A stop 20:29:03 → 20:29:39Z (36 s),
+    dockerd `failed to exit within 35s of signal 15` for spark at 20:29:38Z (SIGKILL, exit 137, accepted in R-Q2);
+    R-B stop 30.3 s, spark `stopped cleanly` (exit 0). No `Aborting`, no `stopping restart-manager` between
+    `Restoring containers` and `Loading containers: done` in either new daemon. `rerun-make-test.txt`: `SMOKE TEST:
+    ALL PASS`, T5-AC7/AC9 exact. Spark access key pattern in the 3 evidence files: 0.
+  - `docs/handovers/task-6-release.md`: new §8a (both restarts, stop durations, spark exit, recovery timings,
+    deviation), AC6 → PASS, F5 closed, verdict → ready to merge with AC16 (CI) pending the PR, runbook restart line.
+  - README: Task 6 box ticked; AC6 "open"/workaround wording removed; cause paragraph, `docker compose up -d` recovery
+    and the optional drop-in kept. ADR 0006: status line and one R4 result line.
+- What went wrong: the R4 precondition "≥ 5 min healthy" was not met for spark/gold in R-A (recreated ≈ 1.5 min
+  before T0 by the af8dbc9 deploy). Recorded as a deviation; it turned R-A into the hung-drain worst case, which
+  still passed, so no third restart was requested.
+- Handover to: Head of Data (merge approval), then orchestrator to open the PR so AC16 (CI) can run.

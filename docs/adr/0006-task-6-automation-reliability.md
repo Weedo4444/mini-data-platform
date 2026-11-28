@@ -1,6 +1,6 @@
 # ADR 0006: Task 6 – hardened compose conventions, a gated connector watchdog, a no-JVM `make status`, a scratch-project test database, CI
 
-- Status: accepted – **APPROVED** (re-check 2026-11-28, see "Re-check"); Design approved by the Head of Data 2026-11-28; release addendum (AC6 F5) APPROVED pending Head of Data R-Q1/R-Q2
+- Status: accepted – **APPROVED** (re-check 2026-11-28, see "Re-check"); Design approved by the Head of Data 2026-11-28; release addendum (AC6 F5) APPROVED (Head of Data R-Q1 = a, R-Q2 = accept), R4 re-run PASS
 - Date: 2026-11-28
 - Task: 6
 - Author: data-architect (agent), approved by: Head of Data (Design approval, 2026-11-28)
@@ -139,6 +139,8 @@ Pass for each restart:
 
 The release report records both stop durations, and the spark exit code at each stop (0 graceful, 137 = SIGKILL after
 35 s; both acceptable).
+
+**Result (2026-11-28): the R4 re-run passed** – R-A stop 36 s (spark SIGKILLed at 35 s), R-B stop 30.3 s (spark exit 0), no abort, all healthy with no command, `make test` 38/38; see `docs/handovers/task-6-release.md` §8a.
 
 ### R5. Questions for the Head of Data
 
