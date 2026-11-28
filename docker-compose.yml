@@ -5,27 +5,35 @@
 # Task 4: spark (Structured Streaming job: CDC topics -> decoded, typed change rows + order-flow aggregate).
 # Task 5: minio (S3 object store, built from pinned source) + minio-init (bucket, policy, Spark key); spark writes
 #         Delta bronze/silver + gold/agg_order_flow_1m to s3a://lake; gold (periodic batch job, star schema).
+# Task 6: cdc-watchdog (restarts a FAILED connector/task, gated on Postgres reachability); json-file rotation and
+#         a mem_limit on every service; project images tagged :1.0.0; tmpfs over every image-declared VOLUME.
 # Decisions: docs/adr/0001-task-1-source-db-and-simulator.md (section 2 = postgres, 3.7 = simulator),
 #            docs/adr/0002-task-2-cdc-debezium-kafka-avro.md (sections 1-8 = the Task 2 services),
 #            docs/adr/0003-task-3-kafka-schema-registry-consumer.md (section 5 = consumer, section 7 = SR headroom),
 #            docs/adr/0004-task-4-spark-structured-streaming.md (sections 6-9 = spark),
-#            docs/adr/0005-task-5-minio-delta-lake.md (sections 1-2 = minio/minio-init, 3 + 6-9 = spark/gold).
+#            docs/adr/0005-task-5-minio-delta-lake.md (sections 1-2 = minio/minio-init, 3 + 6-9 = spark/gold),
+#            docs/adr/0006-task-6-automation-reliability.md (section 2 = cdc-watchdog, 4 = conventions, 6 = order).
+# Project image tags: one platform release tag for all locally built images (ADR 0006 O6), bumped semver-style:
+# patch = fix without a contract change, minor = new feature, major = needs `make spark-reset` / `make clean-start`.
+# No CPU limits on purpose (ADR 0006 O8): CPU is compressible, a limit would only throttle catch-up and JVM starts.
 # No `version:` key on purpose: it is obsolete in Compose v2 and only produces a warning.
 
 name: mini-data-platform
 
-# Shared defaults for every long-running service, so new services stay consistent.
-x-service-defaults: &service-defaults
-  restart: unless-stopped
-  networks:
-    - platform
-
-# json-file rotation (max ~30 MB per container) for the chatty / long-running services (spec Task 3 F15, Task 5 F1).
+# json-file rotation (max ~30 MB per container). Explicit, because Docker's default json-file driver never rotates
+# unless the daemon is configured, and a newcomer's daemon usually is not (ADR 0006 section 4.1).
 x-json-logs: &json-logs
   driver: json-file
   options:
     max-size: "10m"
     max-file: "3"
+
+# Shared defaults for every service (one-shots override `restart`), so new services stay consistent.
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  networks:
+    - platform
+  logging: *json-logs
 
 services:
   postgres:
@@ -49,8 +57,8 @@ services:
       - timezone=UTC
     environment:
       # `:?` makes compose fail loudly when .env is missing instead of starting without a password.
-      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env - run make env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env - run make env}
       POSTGRES_DB: ${POSTGRES_DB:-shop}
     volumes:
       # PGDATA of the 16.x image; PG 18+ moved it, so a major upgrade needs a new ADR.
@@ -58,6 +66,8 @@ services:
     ports:
       # Loopback only: host access for debugging, never exposed on the LAN.
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    # shared_buffers (128 MB) can be fully touched, plus backends and page cache; measured 38 MiB steady (ADR 0006 s7).
+    mem_limit: 512m
     healthcheck:
       # TCP (-h 127.0.0.1), not the socket: during first init the entrypoint runs a temporary
       # socket-only server, and a socket check could report healthy before the real server is up.
@@ -72,6 +82,7 @@ services:
     <<: *service-defaults
     build:
       context: ./simulator
+    image: mini-data-platform-simulator:1.0.0
     depends_on:
       postgres:
         condition: service_healthy
@@ -80,8 +91,8 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-shop}
-      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env - run make env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env - run make env}
       # Fixed: must match the bind mount target below.
       DATA_DIR: /data
       # Overridable from the shell or .env (spec AC15-AC18), e.g. `SIM_MODE=demo docker compose up -d simulator`.
@@ -98,6 +109,8 @@ services:
       # Not `Z` (private label): with `Z` the last container that mounts ./data (e.g. a second `-p test` stack
       # or a later service) relabels it with its own MCS categories and locks the others out.
       - ./data:/data:ro,z
+    # Measured 23 MiB steady (ADR 0006 section 7): 5x headroom.
+    mem_limit: 128m
     healthcheck:
       # The simulator touches /tmp/heartbeat at least every 5 s (also while idle after SIM_MAX_EVENTS),
       # so a stale file means the main loop is stuck. Uses only the image's python, no extra tools.
@@ -142,6 +155,11 @@ services:
       KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
     volumes:
       - kafka_data:/var/lib/kafka/data
+    # The image also declares these two as VOLUMEs; both stay empty (the configure script only reads them when files
+    # exist), and a tmpfs stops every `up` from leaving two anonymous volumes behind (ADR 0006 section 4.4).
+    tmpfs:
+      - /etc/kafka/secrets:size=1m
+      - /mnt/shared/config:size=1m
     ports:
       # Only the host listener is published (loopback); 29092 and the controller port 9093 stay in-network.
       - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
@@ -177,6 +195,9 @@ services:
       # Java test tools (kafka-avro-console-*) run as one-shot `docker compose run --rm --no-deps schema-registry`
       # containers, never `exec` here (ADR 0003 section 7, F10), so this limit only has to fit the registry itself.
       SCHEMA_REGISTRY_HEAP_OPTS: -Xms256m -Xmx256m
+    # Image-declared VOLUME, unused (no TLS): tmpfs instead of an anonymous volume per `up` (ADR 0006 section 4.4).
+    tmpfs:
+      - /etc/schema-registry/secrets:size=1m
     ports:
       - "127.0.0.1:${SCHEMA_REGISTRY_HOST_PORT:-8081}:8081"
     mem_limit: 768m
@@ -192,10 +213,16 @@ services:
     # Debezium 2.7.4 + Confluent AVRO converter (the stock image has no Confluent converter).
     build:
       context: ./connect
+    image: mini-data-platform-connect:1.0.0
     depends_on:
       kafka:
         condition: service_healthy
       schema-registry:
+        condition: service_healthy
+      # Not needed to start (the worker has no DB connection), but compose stops in reverse dependency order: `down`
+      # then stops Connect BEFORE Postgres, so Postgres is not left waiting for Debezium's replication connection
+      # and shuts down cleanly instead of being SIGKILLed after 30 s (Task 2 release L1, ADR 0006 O9).
+      postgres:
         condition: service_healthy
     environment:
       # Read by the Debezium image entrypoint; CONNECT_A_B=v becomes worker property a.b=v.
@@ -217,16 +244,20 @@ services:
       CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
       # Whole-name match: connectors may resolve only these three variables of the worker env.
       CONNECT_CONFIG_PROVIDERS_ENV_PARAM_ALLOWLIST_PATTERN: POSTGRES_USER|POSTGRES_PASSWORD|POSTGRES_DB
-      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env - run make env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env - run make env}
       POSTGRES_DB: ${POSTGRES_DB:-shop}
       HEAP_OPTS: -Xms256m -Xmx640m
     # The image declares /kafka/config as a VOLUME, and the entrypoint only appends/replaces CONNECT_* keys there,
     # so with an anonymous volume a REMOVED variable would stay active after recreate. A tmpfs is empty on every
     # start: the entrypoint copies config.orig and re-applies the env, so the worker config always equals compose.
     # No state is lost: configs/offsets/status live in the _connect-* topics. uid 1001 = the image's kafka user.
+    # /kafka/data (file offsets of standalone mode) and /kafka/logs are the image's other two VOLUMEs: tmpfs, so `up`
+    # leaves no anonymous volume. /kafka/logs stays empty because the image's log4j writes to stdout only (Dockerfile).
     tmpfs:
       - /kafka/config:uid=1001,gid=1001,mode=0755,size=16m
+      - /kafka/data:uid=1001,gid=1001,mode=0755,size=1m
+      - /kafka/logs:uid=1001,gid=1001,mode=0755,size=16m
     ports:
       - "127.0.0.1:${CONNECT_HOST_PORT:-8083}:8083"
     mem_limit: 1g
@@ -260,9 +291,48 @@ services:
     volumes:
       # Shared SELinux label (`z`), same reasoning as ./data. Read-only: the JSON is sent byte for byte.
       - ./connect:/connect:ro,z
+    # curl + sh, about 6 MiB peak (ADR 0006 probe W5).
+    mem_limit: 64m
     # Overrides the anchor: a finished one-shot (exit 0) must stay exited; a transient failure is retried 3 times
     # on top of the script's own retry loop.
     restart: "on-failure:3"
+
+  cdc-watchdog:
+    <<: *service-defaults
+    # Task 6 (ADR 0006 section 2, F4): restarts a FAILED connector or task (onlyFailed, like `make cdc-restart`), but
+    # only while Postgres accepts TCP, so a long Postgres outage spends no attempts; gives up loudly (ERROR line, no
+    # further restarts) after WATCHDOG_MAX_ATTEMPTS failures with the database reachable, so a real, non-retriable
+    # error stays visible. Same image and script as connect-init: no new image. A long-running service (not a mode of
+    # the one-shot) because Docker does not restart `on-failure` containers after a daemon restart, which is exactly
+    # when a connector task fails (Postgres may start later than Connect).
+    image: curlimages/curl:8.23.0
+    entrypoint: ["sh", "/connect/cdc-ctl.sh"]
+    command: ["watch"]
+    depends_on:
+      # Not connect-init: a 404 (connector not registered yet) is handled inside the loop.
+      connect:
+        condition: service_healthy
+    environment:
+      CONNECT_URL: http://connect:8083
+      CONNECTOR_NAME: shop-postgres-cdc
+      WATCHDOG_INTERVAL_SEC: "15"
+      WATCHDOG_MAX_ATTEMPTS: "6"
+      WATCHDOG_BACKOFF_MAX_SEC: "120"
+    volumes:
+      # Shared SELinux label, as connect-init (both mount the same directory).
+      - ./connect:/connect:ro,z
+    # Measured 0.8 MiB steady, 6.3 MiB peak for a curl poll loop (ADR 0006 probe W5).
+    mem_limit: 32m
+    healthcheck:
+      # The loop touches the file every WATCHDOG_INTERVAL_SEC (15 s): older than 60 s = the loop is stuck. It stays
+      # healthy after a give-up (that shows in the log and in `make status`, not here).
+      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(stat -c %Y /tmp/cdc-watchdog.alive) )) -lt 60 ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # The loop sleeps as `sleep & wait` under a TERM trap, so it stops in well under a second.
+    stop_grace_period: 10s
 
   consumer:
     <<: *service-defaults
@@ -270,6 +340,7 @@ services:
     # On-demand reads use `docker compose run --rm --no-deps consumer` with env overrides (see Makefile `consume`).
     build:
       context: ./consumer
+    image: mini-data-platform-consumer:1.0.0
     depends_on:
       kafka:
         condition: service_healthy
@@ -306,12 +377,7 @@ services:
       start_period: 30s
     # Python stops within ~1 s (one poll timeout) and commits; 15 s is the safety margin before SIGKILL.
     stop_grace_period: 15s
-    # Explicit rotation (F15, AC21): the pretty output is chatty and holds PII, so keep at most 30 MB per container.
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    # Log rotation (Task 3 F15: the pretty output is chatty and holds PII) comes from the anchor since Task 6.
 
   minio:
     <<: *service-defaults
@@ -323,8 +389,8 @@ services:
     # Command = image CMD: `minio server /data --console-address :9001`.
     environment:
       # Console login (human) + minio-init. Spark never gets these, it uses the scoped key below (Q7 = a).
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env - run make env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env - run make env}
       # Go soft memory limit below mem_limit: the GC works harder before the cgroup limit is reached.
       GOMEMLIMIT: 640MiB
     volumes:
@@ -344,7 +410,6 @@ services:
       retries: 6
       start_period: 20s
     stop_grace_period: 30s
-    logging: *json-logs
 
   minio-init:
     <<: *service-defaults
@@ -360,11 +425,11 @@ services:
         condition: service_healthy
     environment:
       MINIO_URL: http://minio:9000
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env - run make env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env - run make env}
       S3_BUCKET: ${S3_BUCKET:-lake}
-      SPARK_S3_ACCESS_KEY: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env}
-      SPARK_S3_SECRET_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env}
+      SPARK_S3_ACCESS_KEY: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env - run make env}
+      SPARK_S3_SECRET_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env - run make env}
     # mc stores the alias (with the root secret) under /tmp: a tmpfs keeps it out of the container's writable layer,
     # which outlives the exited one-shot. uid 1000 = the image's minio user.
     tmpfs:
@@ -372,7 +437,6 @@ services:
     mem_limit: 256m
     # Overrides the anchor: a finished one-shot (exit 0) must stay exited; a transient failure is retried 3 times.
     restart: "on-failure:3"
-    logging: *json-logs
 
   spark:
     <<: *service-defaults
@@ -383,7 +447,7 @@ services:
     # One-shot runs (unit tests, spark-sql, AC13/AC24) use `docker compose run --rm --no-deps spark` (see Makefile).
     build:
       context: ./spark
-    image: mini-data-platform-spark:task5
+    image: mini-data-platform-spark:1.0.0
     depends_on:
       kafka:
         condition: service_healthy
@@ -405,8 +469,8 @@ services:
       CHECKPOINT_ROOT: s3a://${S3_BUCKET:-lake}/_checkpoints
       # Scoped key (Q7 = a). s3a reads it from the process env (EnvironmentVariableCredentialsProvider in
       # spark-defaults.conf), so it never enters a Spark/Hadoop conf object, the Spark UI or the start-up log line.
-      AWS_ACCESS_KEY_ID: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env}
-      AWS_SECRET_ACCESS_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env}
+      AWS_ACCESS_KEY_ID: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env - run make env}
+      AWS_SECRET_ACCESS_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env - run make env}
       # Fixed for the service: availableNow ends the job with exit 0, and the restart policy would turn that into an
       # endless re-run loop. One-shot runs override it with `compose run -e SPARK_TRIGGER=availableNow`.
       SPARK_TRIGGER: processingTime
@@ -440,8 +504,6 @@ services:
     # The driver drains running micro-batches (up to 30 s per query, stopTimeout 30 s) before it stops: a graceful
     # stop then writes no duplicates (AC11). 60 s leaves room before SIGKILL.
     stop_grace_period: 60s
-    # Progress lines every 10 s per query + console order flow: rotate like the consumer (max ~30 MB).
-    logging: *json-logs
 
   gold:
     <<: *service-defaults
@@ -452,7 +514,7 @@ services:
     # One run now: `make gold` (stops this service around a one-shot run, so there is never a second gold writer).
     build:
       context: ./spark
-    image: mini-data-platform-spark:task5
+    image: mini-data-platform-spark:1.0.0
     command: ["python3", "-m", "app.gold_service"]
     # Not on `spark`: a missing silver table is a logged `skipped` run, not a failure (F6a 5).
     depends_on:
@@ -462,8 +524,8 @@ services:
         condition: service_completed_successfully
     environment:
       LAKE_ROOT: s3a://${S3_BUCKET:-lake}
-      AWS_ACCESS_KEY_ID: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env}
-      AWS_SECRET_ACCESS_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env}
+      AWS_ACCESS_KEY_ID: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env - run make env}
+      AWS_SECRET_ACCESS_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env - run make env}
       # Empty = code default (300 s / 240 s). Also read by the healthcheck (stale after 2 intervals + 60 s).
       GOLD_INTERVAL_SEC: ${GOLD_INTERVAL_SEC:-}
       GOLD_RUN_TIMEOUT_SEC: ${GOLD_RUN_TIMEOUT_SEC:-}
@@ -482,7 +544,6 @@ services:
       start_period: 120s
     # The scheduler forwards SIGTERM to a running child, waits up to 20 s, then SIGKILLs it; 40 s covers both.
     stop_grace_period: 40s
-    logging: *json-logs
 
 networks:
   # No fixed `name:`: compose prefixes it with the project name, so a second stack

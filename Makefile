@@ -5,12 +5,79 @@ SVC ?=
 # Consumer group shown by `make groups` (the long-running consumer service's group by default).
 GROUP ?= shop-cdc-printer
 
-.PHONY: up down reset clean-start logs ps psql cdc-register cdc-restart cdc-status topics subjects test \
+.PHONY: help env check status simulator-test unit-test \
+        up down reset clean-start logs ps psql cdc-register cdc-restart cdc-status topics subjects test \
         consume consume-json consumer-logs groups consumer-test test-ac14 \
         spark-logs spark-test spark-sql spark-reset test-ac13 \
         lake-ls gold gold-logs lake-optimize
 
-up: ## build and start the stack in the background
+# A bare `make` only prints the help: starting the stack is always an explicit `make up` (Task 6 F9).
+.DEFAULT_GOAL := help
+
+# --- Task 6: entry points (ADR 0006 sections 3, 5, 8) ------------------------------------------------------------
+
+help: ## list all targets with their description (default goal)
+	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | sort \
+		| awk 'BEGIN {FS = ":.*## "} {printf "  %-16s %s\n", $$1, $$2}'
+
+env: ## create .env from .env.example with random secrets + MinIO access keys (never overwrites an existing .env)
+	python3 infra/make_env.py
+
+# Static and offline (no stack, no network, no .env needed), < 1 min; CI job `check` runs exactly this. Every step
+# runs even if an earlier one failed, so one run lists all problems. --env-file .env.example: the placeholders are
+# enough to resolve the config, and a real .env is never read. compose_check prints names and findings only.
+CHECK_BASH = infra/*.sh infra/simtest/run.sh
+CHECK_SH = connect/cdc-ctl.sh infra/minio/minio-init.sh infra/minio/mc-local infra/status/lake_probe.sh
+CHECK_PY = infra/*.py infra/status/*.py
+check: ## static offline checks: compose config + conventions, shell syntax, Python syntax, .env not tracked
+	@rc=0; \
+	docker compose --env-file .env.example config -q && echo "check: compose config OK" || { echo "check: compose config FAILED" >&2; rc=1; }; \
+	docker compose --env-file .env.example config --format json | python3 infra/compose_check.py || rc=1; \
+	SIMTEST_PG_PASSWORD=check-only docker compose -f infra/simtest/compose.yml -p mdp-simtest config -q \
+		&& echo "check: simtest compose config OK" || { echo "check: simtest compose config FAILED" >&2; rc=1; }; \
+	for f in $(CHECK_BASH); do bash -n "$$f" || { echo "check: bash -n $$f FAILED" >&2; rc=1; }; done; \
+	for f in $(CHECK_SH); do \
+		if [ -f "$$f" ]; then sh -n "$$f" || { echo "check: sh -n $$f FAILED" >&2; rc=1; }; \
+		else echo "check: $$f missing" >&2; rc=1; fi; \
+	done; echo "check: shell syntax done"; \
+	python3 -c 'import os, py_compile, sys, tempfile; d = tempfile.TemporaryDirectory(); \
+[py_compile.compile(f, cfile=os.path.join(d.name, "%d.pyc" % i), doraise=True) for i, f in enumerate(sys.argv[1:])]; \
+d.cleanup()' $(wildcard $(CHECK_PY)) && echo "check: python syntax OK" || { echo "check: python syntax FAILED" >&2; rc=1; }; \
+	if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "check: not a git work tree" >&2; rc=1; \
+	elif git ls-files --error-unmatch .env >/dev/null 2>&1; then echo "check: .env is TRACKED by git" >&2; rc=1; \
+	else echo "check: .env not tracked"; fi; \
+	if [ $$rc -eq 0 ]; then echo "check: ALL OK"; else echo "check: FAILED" >&2; fi; \
+	exit $$rc
+
+# Read-only overview (ADR 0006 section 3, spec D2): exit 0 all OK, 1 any DOWN/STALE, 2 only UNKNOWN beside OK.
+status: ## one-screen health + pipeline freshness overview (read-only; exit 0 = all OK, 1 = DOWN/STALE, 2 = UNKNOWN)
+	@COMPOSE="$(COMPOSE)" BUCKET="$(BUCKET)" python3 infra/status/status.py
+
+# Unit test commands as variables, so `unit-test` gets each suite's real exit code (a sub-make would turn every
+# failure into 2). The images are built by compose on first use.
+SIMULATOR_TEST_CMD = bash infra/simtest/run.sh
+CONSUMER_TEST_CMD = $(COMPOSE) run --rm --no-deps -T --entrypoint python consumer -m unittest discover -s consumer/tests -t . -v
+SPARK_TEST_CMD = $(COMPOSE) run --rm --no-deps -T -e SPARK_DRIVER_MEMORY=512m --entrypoint python3 spark -m unittest discover -s tests -t . -v
+
+# F14: all simulator tests incl. the advance_status SQL tests against a disposable PostgreSQL (project mdp-simtest,
+# tmpfs, no host port, random password, always `down -v`). Needs neither the stack nor .env.
+simulator-test: ## simulator unit tests incl. the DB tests, in the simulator image against a throwaway PostgreSQL
+	$(SIMULATOR_TEST_CMD)
+
+# Sequential (memory) and all three even if one fails; exit 0 only if all three pass. No host Python.
+unit-test: ## all unit tests (simulator incl. DB, consumer, spark) in containers; prints one summary line
+	@s=0; c=0; p=0; \
+	$(SIMULATOR_TEST_CMD) || s=$$?; \
+	$(CONSUMER_TEST_CMD) || c=$$?; \
+	$(SPARK_TEST_CMD) || p=$$?; \
+	echo "unit-test: simulator=$$s consumer=$$c spark=$$p"; \
+	[ $$s -eq 0 ] && [ $$c -eq 0 ] && [ $$p -eq 0 ]
+
+# --- Tasks 1-5 ------------------------------------------------------------------------------------------------------
+
+# The guard turns a missing .env into one clear line (compose itself would also refuse, with a longer message).
+up: ## build and start the stack in the background (needs .env: make env)
+	@[ -f .env ] || case "$(COMPOSE)" in *--env-file*) ;; *) echo "up: .env not found - create it with 'make env' (README 'Deploy from scratch')" >&2; exit 1;; esac
 	$(COMPOSE) up -d --build
 
 down: ## stop and remove containers (keeps named volumes = data)
@@ -80,7 +147,7 @@ groups: ## list consumer groups and describe GROUP (default shop-cdc-printer) wi
 
 # AC17: offline unit tests inside the consumer image (no broker needed). Run from WORKDIR /app.
 consumer-test: ## consumer unit tests (unittest, offline) inside the consumer image
-	$(COMPOSE) run --rm --no-deps -T --entrypoint python consumer -m unittest discover -s consumer/tests -t . -v
+	$(CONSUMER_TEST_CMD)
 
 # Not part of `make test`: it creates and deletes the scratch topic t3test.events and its subject (cleanup also on
 # failure); the shop.* topics are never touched.
@@ -98,7 +165,7 @@ spark-logs: ## follow the Spark job (progress lines, quarantine/tombstone WARNIN
 # AC14: offline unit tests in the Spark image (local SparkSession, no broker, no SR). Run from WORKDIR /opt/spark-app.
 # 512m: the tests need far less than the job's 1g and may run next to it.
 spark-test: ## Spark unit tests (unittest, offline) inside the spark image
-	$(COMPOSE) run --rm --no-deps -T -e SPARK_DRIVER_MEMORY=512m --entrypoint python3 spark -m unittest discover -s tests -t . -v
+	$(SPARK_TEST_CMD)
 
 # The spec's SQL helper as a target. Q is read from the ENVIRONMENT ("$$Q"), not pasted into the recipe as $(Q): a
 # query holds backticks (delta.`s3a://lake/...`), which the recipe shell would run as command substitution.

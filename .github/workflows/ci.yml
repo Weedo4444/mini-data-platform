@@ -1,0 +1,64 @@
+# CI for pull requests (Task 6 F10, ADR 0006 section 9): "automation checks the rules, people check the logic".
+# Static checks + all unit tests. No full-stack smoke test (it needs ~6 GB RAM and >= 10 min of streaming; it runs
+# locally as `make test` in every release). No repository secret is used: `make env` writes a throwaway .env with
+# random values, only so compose can interpolate the `${VAR:?}` keys when it builds and runs the test containers.
+# Fallback (ADR 0006 O10, pre-approved): if `unit-spark` is too slow (median > 20 min) or fails for runner reasons on
+# two PR runs, drop that job and record it in README + the release report; Spark tests then run in `make unit-test`.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: the jobs only read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Pinned runner label (never the floating "latest" alias): a silent image switch must not change the toolchain under us.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: docker version --format '{{.Server.Version}}' && docker compose version && python3 --version
+      - name: make check (compose config + conventions, shell/Python syntax, .env not tracked)
+        run: make check
+
+  unit-python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Throwaway .env (random values, never printed)
+        run: make env
+      - name: Build the simulator and consumer images
+        run: docker compose build simulator consumer
+      - name: Simulator tests incl. the advance_status DB tests (disposable PostgreSQL, project mdp-simtest)
+        run: make simulator-test
+      - name: Consumer tests
+        run: make consumer-test
+
+  unit-spark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Throwaway .env (random values, never printed)
+        run: make env
+      - name: Build the Spark image (official spark:3.5.9 base + 9 checksummed jars)
+        run: docker compose build spark
+      - name: Spark tests
+        run: make spark-test

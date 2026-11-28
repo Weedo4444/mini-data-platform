@@ -32,6 +32,10 @@ COPY --from=fetch /home/curl_user/jars/ /kafka/connect/confluent-avro-converter/
 
 # /kafka/config is a tmpfs in docker-compose.yml (review nit 4), so the entrypoint rebuilds the worker properties
 # from config.orig + CONNECT_* on every start and a removed variable cannot linger. config.orig only has Kafka's
-# default log4j file; copy the image's Debezium one over it so the tmpfs start logs exactly like before
-# (stdout + connect-service.log, with the dbz connector context in every line).
-RUN cp /kafka/config/log4j.properties /kafka/config.orig/log4j.properties
+# default log4j file; copy the image's Debezium one over it so the tmpfs start logs like before (dbz connector
+# context in every line). Task 6 (ADR 0006 O7): the root logger drops the hourly file appender, whose files under
+# /kafka/logs were never deleted; stdout (json-file, 10m x 3 in compose) is the only copy. The entrypoint's LOG_LEVEL
+# substitution matches `=INFO, stdout`, so it keeps working. The grep fails the build if the base image's line changes.
+RUN sed 's/^log4j\.rootLogger=INFO, stdout, appender$/log4j.rootLogger=INFO, stdout/' \
+        /kafka/config/log4j.properties > /kafka/config.orig/log4j.properties \
+    && grep -qx 'log4j.rootLogger=INFO, stdout' /kafka/config.orig/log4j.properties
