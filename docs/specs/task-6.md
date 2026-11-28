@@ -183,14 +183,14 @@ signals below.
 | F4 | **Connector self-healing (T2 L2, Q3 = a).** A FAILED connector or task is restarted automatically (onlyFailed restart, as `make cdc-restart`), with bounded backoff, one log line per action, and a loud stop (ERROR line, no endless loop) when the same failure repeats N times, so a non-retriable error (bad config, invalidated slot) is visible, not hidden. Small footprint (≤ 64 MB), pinned image, healthcheck, conventions of F2; ideally reuses `curlimages/curl` + `connect/cdc-ctl.sh` (new mode) – no new image. Never restarts a RUNNING task. |
 | F5 | **Unhealthy-state policy (Q4 = a: accept and document, no autoheal sidecar, no Docker socket mount).** README "Operations" contains a healthcheck table: per service what the check proves, which failure it misses, what Docker does when it turns unhealthy (nothing, except gating `depends_on` at start), and what covers the gap (self-exit + restart policy, watchdog, `make status`, human). |
 | F6 | **Restart after a Docker daemon restart / host reboot.** With `restart: unless-stopped`, all long-running services come back and the pipeline flows again with no command typed, even though Docker ignores `depends_on` order on a daemon restart (every service must tolerate its dependencies starting later: retry or exit-and-restart, never a permanent failed state). One-shots that already exited 0 must not re-run harmfully (they are idempotent). README states the prerequisite that the Docker service starts at boot (`systemctl enable docker` or equivalent) and that a container stopped by hand (`docker compose stop` / `kill`) stays stopped. Tested by a Docker daemon restart (Q7 = a) that the **Head of Data runs** (`sudo systemctl restart docker`; agents have no sudo) when the orchestrator asks during Release; the agent prepares and records before and after (AC6). A real host reboot is optional, at the Head of Data's discretion, with the same evidence. |
-| F7 | **Status overview (Q5 = a).** One read-only command (`make status`) that prints, per service, state/health/restart count/OOM, the exit code of both one-shots, connector + task state, and the pipeline freshness (age of the last spark progress line per query and of the last `gold run status=ok`); exits 0 only when all are OK and names what is not; ≤ 30 s; no JVM start; no secret or row value in the output. Freshness definitions by the data-modeler (`## Data model`). |
+| F7 | **Status overview (Q5 = a).** One read-only command (`make status`) that prints, per service, state/health/restart count/OOM, the exit code of both one-shots, connector + task state, the CDC heartbeat, and the pipeline freshness of every lake layer; exits 0 only when all lines are `OK` and names what is not; ≤ 30 s including one re-sample; no JVM start; no secret or row value in the output. **Freshness is defined by `## Data model` D2** (binding): backlog (Kafka high watermark vs. the checkpoint offset; for the order flow, newer bronze data commits) combined with progress age (newest checkpoint batch; gold = newest `WRITE` commit of `gold/agg_daily_sales`, the `gold run status=ok` line is an allowed equivalent), status values `OK flowing` / `OK idle` / `STALE` / `DOWN` / `UNKNOWN`, thresholds, re-sample and exit codes as in D2. A quiet source is `OK idle`, never `STALE`. |
 | F8 | **Disk growth measured and bounded.** All container logs bounded by F2 (1); per-volume growth (`pg_data`, `kafka_data`, `minio_data`) measured over ≥ 1 h of normal running and extrapolated per day/week in the runbook together with the maintenance action (`make lake-optimize`, run by hand – Q8 = a – with a recommended cadence derived from the measurement) and the "disk full" symptom → fix row. No scheduled or automatic `OPTIMIZE`/`VACUUM`. |
 | F9 | **Make entry points.** `make help` (lists every target with its `##` text); `make unit-test` (simulator – including the F14 database test – + consumer + spark unit tests, each in a container, no host Python needed – the simulator tests today need host Python; one exit code for all); `make check` (static, offline, < 1 min: `docker compose --env-file .env.example config -q`, the convention check of AC1, `bash -n` / `sh -n` of the scripts). These are also what CI runs (F10). Existing targets (`spark-test`, `consumer-test`, …) keep their names and behaviour. |
 | F10 | **CI (Q6 = a).** A GitHub Actions workflow on pull requests to `main` running `make check` and the unit tests (simulator incl. F14, consumer, spark) with `.env.example` only (no repository secret), every action pinned to a version tag or SHA, no full-stack smoke test. Green on the Task 6 PR. If building the Spark image makes CI impractically slow, ADR 0006 may leave the Spark tests to `make unit-test` locally and must record that; static checks, simulator (incl. F14) and consumer tests always run in CI. |
 | F11 | **README as the single entry point.** (1) **Architecture**: diagram (ASCII or Mermaid) of the data flow and a service table (service, image:tag, purpose, host port, volume, `depends_on`, `mem_limit`) that matches `docker compose config`; (2) **Deploy from scratch** rewritten for a fresh clone: prerequisites (Linux x86_64 tested, Docker Engine + Compose v2 minimum versions, RAM, disk, internet on first build and which hosts, free ports, docker group, SELinux, umask/readability, host tools for `make test`), numbered steps, expected timings cold and warm, how to verify (`make status`, then `make test`), stop / start / reset / clean start; per-task timing paragraphs replaced by one measured table; (3) **Upgrading an existing stack** (separate: Task 4→5 `spark_data`, new `.env` keys); (4) **Operations** (runbook): failure-mode table symptom → check → fix for every AC7 row plus disk full, healthcheck table (F5), maintenance, where state lives, backup = none (volumes) – stated; (5) **Known limitations** updated (L1/L2 outcome, D4 superuser = accepted risk (Q9 = a), daemon-restart result and whether a real reboot was tested, unhealthy not auto-restarted, no alerting, manual lake maintenance, MinIO archived, platform tested only on Linux x86_64, empty console-consumer groups, `advance_status` guard-miss fallback = Task 1 nit 1 unchanged); (6) Status: Task 6 ticked with a link to the release report. Task deep-dive sections (CDC, consumer, Spark, lake, "Reading data from MinIO") stay; only cross-links and outdated sentences change. |
 | F12 | **Release evidence.** `docs/handovers/task-6-release.md`: fresh-clone cold timeline, convention check output, failure-mode matrix results, daemon-restart/reboot result, disk measurements, regression results, runbook. |
 | F13 | **Scope guard.** No change to data contracts (topics, subjects, bronze/silver/gold schemas, MERGE rules), simulator behaviour, connector config, Spark/gold logic. Allowed changes to earlier services: F2, F3, F4 (a watchdog mode in `connect/cdc-ctl.sh` is allowed; `connect/shop-postgres-cdc.json` stays unchanged) and F14 (new test files under `simulator/tests/`, no change to simulator runtime code). Anything else goes back to the analyst as an issue first. |
-| F14 | **Automated test of the simulator's status-change SQL path** (closes Task 1 review nit 7 / R2-3; Head of Data addition). A test drives `Simulator.advance_status()` (`simulator/simulation.py`) against a real, disposable PostgreSQL 16 database with the three tables created and seeded **by the simulator's own code** (`load_plan` + `db.ensure_table` from the `data/` CSVs or a small fixture set, so the inferred schema is the production one), with a fixed `random.Random` seed. It runs **without the full stack** (no Kafka, Connect, Spark, MinIO; never against the stack's `pg_data`) and is part of `make unit-test` (F9) and CI (F10). It asserts at least: (1) on success exactly one row changes, its new status is an allowed lifecycle transition of its old one (`rules.is_allowed_transition`), `updated_ts` increases, `order_ts` and all other columns are unchanged, the method returns `True`; (2) the changed order was one of the `rules.OLDEST_OPEN_POOL` oldest open orders by (`order_ts`, `order_id`); (3) orders in a final status (`DELIVERED`, `CANCELLED`) are never changed, also over many calls; (4) with no open order it returns `False` and changes nothing; (5) guard miss: when the chosen row's status no longer equals the read status (e.g. a stale candidate injected, or a second connection updates it first – technique by the data-engineer), the guarded `UPDATE` changes 0 rows, the method returns `False` and logs the `status change skipped` WARNING (pins today's behaviour; Task 1 nit 1 is not changed, F13); (6) the same seed and the same starting data give the same sequence of transitions (deterministic, fixes the triviality noted in R2-3 for this path). The test database is created and removed by the test run (no leftovers), the run needs no `.env` secrets (throwaway credentials), and without a database configured (or without `psycopg` importable) the test reports **skipped** with a clear reason instead of failing (so `python3 -m unittest` on a bare host still works). Disposable-database mechanism (throwaway `postgres:16.16-trixie` container via `docker run`/`compose run -p <scratch project>`, a CI service container, or other) → **ADR 0006, open design point**. |
+| F14 | **Automated test of the simulator's status-change SQL path** (closes Task 1 review nit 7 / R2-3; Head of Data addition). A test drives `Simulator.advance_status()` (`simulator/simulation.py`) against a real, disposable PostgreSQL 16 server (`postgres:16.16-trixie`). Test data and cases are **binding in `## Data model` D4**: the **full production seed** (`data/*.csv`, 220 rows) loaded only by the simulator's own code (`csvmodel.load_plan` → `db.ensure_table`, connection via `db.connection_kwargs`), no fixture subset; scenarios are arranged afterwards by `UPDATE`s of `orders.status` / `orders.order_ts` only; constants come from `rules`, fixed `random.Random` seeds. It runs **without the full stack** (no Kafka, Connect, Spark, MinIO; never against the stack's Postgres or `pg_data`) and is part of `make unit-test` (F9) and CI (F10). Cases (D4): (1) successful transition – exactly one row changes, allowed lifecycle transition, `updated_ts` increases, all other columns and the other tables unchanged, all 5 lifecycle edges covered for the pinned seed; (2) oldest-open pick – **setup: `order_id` 1120 (a `NEW` order) moved to the oldest `order_ts`** (`2025-11-01 00:00:00+00`), so the pool is {1120, 1094, 1095, 1097, 1099}; over seeds 0…49 every pick is in that pool, 1101 and later are never picked, and all five are reached; (3) final statuses never change over a full drain (≤ 45 `True` calls, then `False`); (4) no open order → `False`, nothing changed, no WARNING, no random draw; (5a) guard miss via a second autocommit connection that commits a status change between the candidate pick and the guarded `UPDATE` → `False`, one `status change skipped` WARNING, the raced row keeps the other connection's values; (5b) **the `tick()` fallback is pinned**: same race with `rules.pick_event` forced to `advance_status` → `tick()` returns `True` because it falls back to `new_order` (121 rows, new order 1121 `NEW`) – this documents Task 1 nit 1 as today's behaviour, unchanged per F13; (6) same seed + fresh data → identical transition sequence (≥ 24 steps) over two RNG instances, a different seed → a different sequence. **Isolation per database (D4 isolation rule, binding):** the run owns a database on a disposable server (a separate schema is impossible, `db.SCHEMA` is hard-coded); connection only from test-specific variables with throwaway credentials, never `POSTGRES_*` / `.env`; the test refuses the stack's server and **errors out** (no skip, no drop) if any of the three tables already exists; it drops only its own tables between cases; no leftover container, volume or database. Without a configured test database, or without `psycopg` importable, it reports **skipped** with a clear reason (so `python3 -m unittest` on a bare host still works). Disposable-server mechanism (throwaway container via `docker run` / `compose run` under a scratch project, a CI service container, or other) → **ADR 0006, open design point**. |
 
 ---
 
@@ -219,7 +219,8 @@ Masking options unchanged (T5 Q4: bronze/silver raw, gold masked).
 and needs no repository secrets. Reports never paste `docker compose config` output with environment values (the AC1
 check prints structure only). Watchdog/status run in-network and need no secret (Connect REST and Docker state only;
 no `docker.sock` mount – Q4 = a). The F14 test uses throwaway credentials for its disposable database, never the
-`.env` secrets, and its database holds only seed/fixture data (synthetic, `example.com`), removed after the run.
+`.env` secrets, and its database holds only the synthetic seed data (`example.com`), removed after the run; assertion messages carry ids
+and statuses only (D4).
 
 **Retention (stated in the runbook).** Kafka 7 days; Delta log 30 days / `VACUUM` 7 days (manual `make lake-optimize`, Q8 = a); Postgres
 WAL for an inactive slot ≤ 1 GB; container logs ≤ 30 MB each; MinIO grows until maintenance (measured per day, F8);
@@ -232,23 +233,210 @@ release evidence in git.
 No new business entity, table, key or grain; bronze/silver/gold contracts of Task 5 stay binding. What the modeler is
 asked to confirm or define:
 - **"No data-contract change"** statement for Task 6 (F13), so the reviewer can check the diff against it.
-- The **freshness signals** of `make status` (Q5 = a) (operational, not stored): per layer which timestamp counts
-  (bronze/silver: last `progress query=changes_<t>` line with `input>0` or the heartbeat; gold: last
-  `gold run status=ok` line; order flow: last `order_flow_1m` progress), thresholds (proposal: bronze/silver stale
-  after 60 s of no progress *while the simulator runs*; gold stale after 2 × `GOLD_INTERVAL_SEC` + 60 s, same rule as
-  its healthcheck), and the output grain (one line per service + one per pipeline layer).
+- The **freshness signals** of `make status` (Q5 = a; operational, not stored): **defined in `## Data model` D2**
+  (backlog + progress age, not the age of the last log line, because progress lines appear only when `input>0` and
+  `customers`/`products` change only about every 17 s). My first proposal ("stale after 60 s without progress") was
+  rejected there for that reason.
 - Service inventory (entity = compose service; key = service name; attributes = image:tag, ports, volume, depends_on,
   limits) as the README Architecture table – derived from `docker compose config`, no history.
-- F14 test data: the test schema must be the one the simulator infers from the CSVs (`load_plan` + `ensure_table`), so
-  the test exercises the production DDL (identity PK, `NUMERIC`, `TIMESTAMPTZ`, status `TEXT`); a fixture subset of
-  the seed is fine if it keeps open orders in every open status, final-status orders and a known `order_ts` order
-  (proposal for the modeler/engineer; no contract change).
+- F14 test data: **defined in `## Data model` D4** – the full production seed loaded by the simulator's own code
+  (`load_plan` + `ensure_table`), scenarios arranged afterwards by `UPDATE`s only; no fixture subset (inference is
+  data-driven, a subset could change the DDL).
 
 ## Data model
 
-_Placeholder for the `data-modeler` (stage 3 Design – model). Expected to be short: the no-change statement (F13),
-the freshness signal definitions and thresholds of `make status` (Q5 = a), and a confirmation of the F14 test-data
-rule above._
+| | |
+|---|---|
+| Author | `data-modeler` (stage 3 Design – model), 2026-11-28 |
+| Inputs | Blocks 1–5, Head of Data decisions; Task 1–5 `## Data model` sections (binding contracts, esp. Task 5 L1–L13); `simulator/{simulation,rules,db,csvmodel,inference,config,main,runtime}.py`; `data/*.csv`; `spark/app/{job,listener,healthcheck,gold_service,gold_healthcheck,config}.py`; `connect/shop-postgres-cdc.json`; `docker-compose.yml`; Task 5 release report |
+| Scope | **No new business entity, table, topic, subject, Delta path or column.** This section defines (D1) the frozen contracts and the evidence for them, (D2) the operational freshness signals of `make status` (computed, never stored), (D3) the service inventory, (D4) the F14 test data. Mechanisms (scripts, clients, file names) → ADR 0006 |
+| Marker | *(verify)* = to confirm by a probe during Build and correct here if it differs |
+
+### D1. No data-contract change (F13) and how AC15 proves it
+
+Every contract below stays **identical** to the Task 5 release (`main` 9c8b79e). Task 6 may only add operational
+consumers of these contracts (status, watchdog, tests); none of them writes to a contract object.
+
+| # | Contract | Frozen items | Static evidence (git) | Runtime evidence (B0 = Task 5 stack, B1 = Task 6 stack) |
+|---|---|---|---|---|
+| C1 | PostgreSQL tables (simulator DDL from `data/*.csv`) | 3 tables, columns, order, types, NOT NULL, identity PKs, FKs + FK indexes, `REPLICA IDENTITY FULL`; publication `shop_cdc_publication` (`puballtables`), slot `shop_cdc_slot` (`pgoutput`) | `data/` and simulator runtime code unchanged (E0) | **catalog fingerprint** equal: sha256 of the sorted output of `information_schema.columns` (table, ordinal, name, data_type, precision, scale, is_nullable, is_identity) + `pg_get_constraintdef` per constraint + `pg_indexes.indexdef` + `relreplident` + publication/slot name and plugin, for the 3 tables. No row values |
+| C2 | Kafka topics | `shop.public.{customers,products,orders}` + `__debezium-heartbeat.shop`: 1 partition, RF 1, `cleanup.policy=delete`, `retention.ms=604800000` | `connect/shop-postgres-cdc.json` byte-identical | topic list + `kafka-configs --describe` of the 4 topics equal |
+| C3 | AVRO subjects (Schema Registry) | 8 subjects (6 CDC + 2 heartbeat), global `BACKWARD` | same as C2 | subject list equal; per subject sha256 of the schema text of `versions/1` equal B0 ↔ B1; on B1 (fresh stack) every subject has exactly `[1]`; on any stack upgraded in place (AC5/AC6/AC7 runs, no `down -v`) the version list is **unchanged** before vs. after the Task 6 deploy |
+| C4 | Connector config | `connect/shop-postgres-cdc.json` (incl. `errors.log.include.messages=false`, `decimal.handling.mode=string`, heartbeat 10 s) | `git diff main -- connect/shop-postgres-cdc.json` empty (the watchdog mode lives in `cdc-ctl.sh`, allowed) | `GET /connectors/shop-postgres-cdc/config` equals the file (`cdc-ctl.sh register` reports "unchanged" on a re-run) |
+| C5 | Delta tables and paths | 12 tables (`bronze/<t>`, `silver/<t>`, `gold/{dim_customer,dim_product,dim_date,fact_orders,agg_daily_sales,agg_order_flow_1m}`; `bronze/quarantine/<t>` when created); columns, Spark types, nullability, partitioning (`ingest_date` on bronze only), table properties (`delta.appendOnly=true` on bronze/quarantine), MERGE rule (Task 5 L5), gold build rules (L7–L9), log wording (Task 5 L11, Task 1 log lines) | `spark/app/`, `spark/conf/`, `spark/jars.lock` unchanged | per table: sha256 of `df.schema.json()` + `DESCRIBE DETAIL` (`format`, `partitionColumns`, `properties`) equal B0 ↔ B1. A difference may only be a nullable column appended at the end on B0 that came from a B0 test history (Task 5 L13), never from Task 6 |
+| C6 | Checkpoint layout | `s3a://lake/_checkpoints/{changes_customers,changes_products,changes_orders,order_flow_1m,order_flow_1m_console}` (5 dirs, one per query, outside the table prefixes) | as C5 | `MC ls local/lake/` = `_checkpoints/ bronze/ gold/ silver/`; `MC ls local/lake/_checkpoints/` = the 5 dirs (T5-AC4) |
+| C7 | Consumer output | Task 3 render format, PII masking, topic regex `^shop\.public\..+` | `consumer/*.py` unchanged | consumer unit tests + smoke-test T3 checks PASS |
+| C8 | Data equality end to end | bronze = Kafka, silver = PG, gold rules, no window twice | – | `make test` ALL PASS, `make test-ac13`, `make test-ac14` |
+
+**E0 – the exact static check** (replaces the AC15 diff command, see issue I1):
+
+```bash
+git diff --stat main -- simulator ':(exclude)simulator/tests' consumer spark/app spark/conf spark/jars.lock \
+  connect/shop-postgres-cdc.json data                     # expected: empty
+git diff --name-status main -- simulator/tests            # expected: only `A` lines (new test files)
+```
+
+Image packaging files (`simulator/Dockerfile`, `.dockerignore`, `requirements.txt`) are not runtime code, but a change
+there needs an ADR 0006 reason and must not change the installed runtime dependencies.
+
+**Baseline rule.** The Task 5 release recorded no schema fingerprints, so B0 must be captured **from the running
+Task 5 stack before any Task 6 image or compose change is deployed on it, and before AC3's `down -v --rmi local`**
+(issue I3). Release evidence = the B0 and B1 fingerprint files side by side, with a `diff` that shows nothing. Every
+fingerprint is structure only: names, types, counts, hashes, never a row value or a secret.
+
+**AVRO / Delta evolution.** Task 6 changes nothing. Task 2 E8 and Task 5 L13 stay the rules: the only safe in-place
+change is adding a nullable column (AVRO `BACKWARD` + Delta `mergeSchema` at the end); everything else is a reset.
+
+### D2. Freshness signals of `make status` (F7, AC9)
+
+**Principle: "stale" means data is waiting and nothing is processing it, not "no new commit for N seconds".**
+A rule based only on age cannot tell a quiet source from a hung pipeline. The real cadence also rules it out for the
+sparse tables: in `normal` mode the simulator runs 1 tick/s with weights 20/65/6/6/3, so `orders` changes ≈ 0.9×/s,
+but `customers` and `products` change only ≈ 0.06×/s each (mean gap ≈ 17 s). The probability of 60 s without a
+customers event is 0.94^60 ≈ 2.4 %, so the analyst's "60 s without progress" rule would show a healthy stack as STALE
+in about 1 of 40 runs. And with the simulator stopped or `SIM_MAX_EVENTS` reached, every layer would turn STALE.
+Each pipeline signal therefore combines **backlog** (unprocessed input exists upstream) with **progress age** (time since
+the consumer of that input last started a batch).
+
+**Status values (one per line):**
+
+| Value | Meaning |
+|---|---|
+| `OK` | healthy. Pipeline lines add a word: `flowing` (backlog > 0 and progress within threshold, or a batch within threshold) or `idle` (backlog = 0, no batch for longer than the threshold = quiet source, **expected**) |
+| `STALE` | backlog > 0 **and** progress age > threshold, confirmed by one re-sample (below) |
+| `DOWN` | the service or one-shot is not in its required state, or the producing service of a pipeline signal is DOWN (the line names the cause, e.g. `DOWN (spark not running)`) |
+| `UNKNOWN` | the signal could not be read (source unreachable, `health: starting`, first run not yet due) |
+
+**Exit code:** `0` = every line `OK`; `1` = at least one `DOWN` or `STALE`; `2` = no `DOWN`/`STALE` but at least one
+`UNKNOWN`. ADR 0006 may merge `2` into `1`, but it must stay non-zero. The last line is a summary such as
+`status=STALE not_ok=silver/products`.
+
+**Confirmation re-sample:** if a pipeline line is suspected `STALE` in the first sample, read only its backlog and
+progress again after `W = trigger + 5 s` (15 s by default). It becomes `STALE` only if the progress position has not
+moved. Why: when a quiet period ends, the first new message sees an old progress age for up to one trigger (10 s);
+the re-sample removes that false positive. Budget: one read round plus at most one re-sample, ≤ 30 s in total (N/F7).
+
+#### D2.1 Service lines (one per compose service, 11 + watchdog)
+
+| Source (Docker state, `docker compose ps -a` / `docker inspect`) | Rule |
+|---|---|
+| long-running service: `State.Status`, `State.Health.Status`, `RestartCount`, `State.OOMKilled` | `running` + `healthy` → `OK`; `running` + `starting` → `UNKNOWN`; `unhealthy`, `restarting`, `exited`, `created`, missing → `DOWN`. Restart count and OOM flag are printed (information, not part of the verdict: the count is cumulative per container, so it has no baseline) |
+| one-shot (`connect-init`, `minio-init`): `State.Status`, `State.ExitCode` | `exited` + `0` → `OK` (`exit 0`); any other exit code, never ran, or still running after its `CDC_WAIT_SEC` → `DOWN` |
+| `simulator` extra detail (no effect on the verdict) | `activity=active` if the newest DML log line (`INSERT order`, `UPDATE order\|customer\|product`, `PURGE order`, read by its Docker timestamp only, never printed) is ≤ max(30 s, 10 × `SIM_INTERVAL_SEC`) old; `activity=idle (SIM_MAX_EVENTS reached)` if the current container logged `reached SIM_MAX_EVENTS`; else `activity=idle`. This explains an `idle` on the pipeline lines |
+
+#### D2.2 CDC lines
+
+| Line | Source | Read without a JVM (mechanism → ADR) | Threshold, rule | Why |
+|---|---|---|---|---|
+| `connector shop-postgres-cdc` | Connect REST `/connectors/shop-postgres-cdc/status`: connector state + task 0 state | curl (`cdc-ctl.sh status`); never print `trace` (it can hold values) | both `RUNNING` → `OK`; any `FAILED`, `PAUSED`, or 404 → `DOWN`; `UNASSIGNED` / `RESTARTING` → `UNKNOWN`; REST down → `UNKNOWN` (the `connect` line is `DOWN` anyway) | the watchdog (F4) heals `FAILED`; if it gave up, the state stays `FAILED` and shows here |
+| `cdc heartbeat` | Kafka timestamp of the **last record** of `__debezium-heartbeat.shop` (offset = high watermark − 1). Only the timestamp is read, the value is not decoded | a Python Kafka client (e.g. in the consumer image) | age ≤ 60 s → `OK`; > 60 s while the connector is `RUNNING` → `STALE`; no record → `UNKNOWN` | `heartbeat.interval.ms=10000` makes Debezium write ≈ 1 record / 10 s **also when no table changes** (ADR 0002 N7), so this is quiet-proof. 60 s = 6 missed heartbeats. It catches a task that is `RUNNING` but stuck. *(verify)* in Build: with the simulator stopped, heartbeat records keep coming ≤ 10–15 s apart; the record timestamp type is `CreateTime` |
+
+#### D2.3 Lake lines (bronze, silver, gold)
+
+Notation per table `t ∈ {customers, products, orders}`: query `q = changes_<t>`, checkpoint `C = s3a://lake/_checkpoints/q`.
+Threshold `T_lake = max(60 s, 6 × SPARK_TRIGGER_INTERVAL_SEC)`; the default is **60 s** (6 triggers, the same as the
+spark healthcheck's `MAX_AGE_SEC`).
+
+| Line | Backlog (unprocessed input) | Progress position / age | Rule | Extra detail printed (no verdict) |
+|---|---|---|---|---|
+| `bronze/<t>` and `silver/<t>` (two lines, same verdict) | `lag_t = E_t − P_t` (messages). `E_t` = high watermark of `shop.public.<t>` partition 0. `P_t` = the topic's partition-0 offset in the **newest** `C/offsets/<n>` file (Spark's "next offset to read", the same semantics as the high watermark). Note: `tombstones.on.delete=false`, no transactions, so every offset is one data record | progress = `batchTimestampMs` (line 2 of the newest `C/offsets/<n>`, i.e. the start of the newest planned batch); age = now − progress | not `running` spark → `DOWN`; `lag_t = 0` → `OK` (`idle` if age > `T_lake`, else `flowing`); `lag_t > 0` and age ≤ `T_lake` → `OK flowing`; `lag_t > 0` and age > `T_lake` → re-sample → `STALE` if `<n>` is unchanged; no checkpoint yet: `UNKNOWN` while spark is `starting`, else `STALE` if `E_t > 0` | `lag=<n>`; batch `<n>` and whether `C/commits/<n>` exists (`in_flight`); the table's latest Delta version and commit age (below) |
+| `gold/agg_order_flow_1m` (streaming, query `order_flow_1m`) | backlog = the newest **data** commit of `bronze/orders` (operation not `OPTIMIZE`/`VACUUM*`) has a `commitInfo.timestamp` later than the progress time of `order_flow_1m` | as above, from `_checkpoints/order_flow_1m/offsets/<n>` | same rule and threshold | newest `window_start` is **not** a freshness signal: windows close only after window 1 min + watermark 2 min, so it trails the clock by ≈ 3 min by design |
+| `gold (batch)` (5 star tables) | n/a: gold rebuilds by full overwrite every run, also with unchanged input, so a quiet source does not matter | progress = `commitInfo.timestamp` of the newest `WRITE` commit of **`gold/agg_daily_sales`** (written last in a run, Task 5 L9 4, so it means "all five tables written"). Allowed equivalent: Docker timestamp of the last `gold run status=ok` line | `T_gold = 2 × GOLD_INTERVAL_SEC + 60 s` (660 s by default). gold not `running` → `DOWN`; age ≤ `T_gold` → `OK`; > `T_gold` → `STALE`; no gold commit yet: `UNKNOWN` (`waiting for first run`) while the gold container has been up ≤ `T_gold`, else `STALE` | last outcome word (`ok` / `skipped` / `failed`) and `fact_orders` row count from the last `gold run status=ok` line (counts only) |
+
+**Checked against the real cadence:**
+- Spark trigger 10 s; a batch normally finishes in a few seconds. `orders` gets a batch about every 10 s, while
+  customers/products get one only when an event arrived. The backlog condition makes the sparse tables safe.
+- Simulator stopped (AC9), or `SIM_MAX_EVENTS` reached: no new Kafka records, so after at most one trigger
+  `lag = 0` and every lake line shows `OK idle`. With `SIM_MAX_EVENTS` reached the simulator line is `OK` and the exit
+  code is `0`. With the simulator stopped by hand, only the **simulator service line** is `DOWN` (exit code `1`); the
+  data lines correctly say `idle`, not `STALE` (issue I4).
+- Purge (3 % of ticks, `CANCELLED` older than `SIM_PURGE_AFTER_SEC` = 300 s in `normal`) only adds `d` records to
+  `orders`, without tombstones. It changes neither the lag arithmetic nor the cadence.
+- Gold: fixed rate 300 s, timeout 240 s. Two successful runs normally end ≈ 300 s apart. With one failed or timed-out
+  run in between, the gap is ≈ 600 s + (duration difference). So 660 s tolerates exactly **one** missed run and flags
+  two, the same tolerance as the gold healthcheck. Deliberate difference: the healthcheck counts `skipped` as success
+  (liveness of the scheduler), but freshness does not, because a skipped run writes nothing. On a clean start the
+  `UNKNOWN`-until-`T_gold` grace covers the skipped runs before silver exists (first gold ≤ 12 min, N3).
+- `make lake-optimize` writes `OPTIMIZE`/`VACUUM` commits. That is why no verdict uses the "latest Delta commit" of a
+  bronze/silver table (a maintenance commit would make a stale table look fresh), and why gold and order flow use
+  data commits (`WRITE`) only.
+- After an outage with a backlog (AC7), `maxOffsetsPerTrigger=20000` batches start every trigger, so the progress
+  age stays small: `OK flowing` with a decreasing `lag`, not `STALE`.
+
+**Reading rules (what, not how):** checkpoint `offsets/` and `commits/` keep only the last ~100 batches (Spark default
+`minBatchesToRetain`), so listing them is cheap. A `_delta_log/` must **never be listed in full** (≈ 8 600 commits per
+table per day with 30-day log retention). Read `_last_checkpoint` and list only the keys from that version on.
+MinIO is read with the existing `mc` helper, Kafka with a Python client, Docker and Connect with the CLI and curl.
+No JVM is started.
+
+**Output grain and privacy:** one line per service, one per connector, `cdc heartbeat`, 3 × bronze, 3 × silver,
+`gold/agg_order_flow_1m`, `gold (batch)`, then the summary line. Allowed content: names, states, status words,
+offsets, lags, batch ids, Delta versions, ages in seconds, UTC timestamps, row counts. Never allowed: log message
+text, row values (`first_name`, `last_name`, `email`, city), Connect `trace`, environment values or secrets
+(AC9 `@example.com` count = 0, AC18). `make status` is read-only. It stores nothing, so no status table exists in
+the lake.
+
+### D3. Service inventory (README "Architecture" table, F11 (1))
+
+Entity = compose service. Key = `service` (compose service name). Columns: `image:tag`, `purpose`, `host port`
+(loopback), `volume` (named / tmpfs / bind with label), `depends_on` (+ condition), `mem_limit`, `restart`,
+`healthcheck` (what it proves, F5). History rule: **overwrite**. It is derived from `docker compose config` on every
+change, never maintained by hand. AC13 compares it with compose.
+
+### D4. F14 test data for `Simulator.advance_status()` (refines block 4)
+
+**Schema and seed: the full production seed, no fixture subset.** The test builds its tables only with the
+simulator's own code: `csvmodel.load_plan("<repo>/data")` → `db.ensure_table(conn, spec)` for each spec in plan
+order. The connection is opened with `db.connection_kwargs(<test Config>)` (autocommit + `timezone=UTC`, as in
+production; `conn.transaction()` relies on autocommit). A subset of the CSVs is **rejected**: inference is
+data-driven (`NUMERIC(p,s)` from the digits seen, `NOT NULL` from the absence of empty values (e.g. `customers.city`
+is nullable only because seed rows have an empty city), `INTEGER`/`BIGINT` from the range), so a subset could produce a
+different DDL than production. Scenario states are arranged **after** the load by `UPDATE`s of `orders.status` /
+`orders.order_ts` only, as listed per case. The 220 seed rows load in well under a second.
+
+**Seed facts the cases rely on** (from `data/orders.csv`): 120 orders = 88 `DELIVERED`, 8 `CANCELLED`, 10 `SHIPPED`,
+7 `PAID`, 7 `NEW`. Open orders by (`order_ts`, `order_id`): 1094, 1095, 1097, 1099, 1101 (all `SHIPPED`), then 1102 …
+1120. In the seed, `order_ts` order **equals** `order_id` order and there are no ties, so case 2 arranges a row that
+breaks this. Upper bound for draining all open orders: 7×3 + 7×2 + 10×1 = **45** successful calls (minimum 24).
+Constants are referenced from `rules` (`OLDEST_OPEN_POOL`, `OPEN_STATUSES`, `FINAL_STATUSES`, `TRANSITIONS`), never
+hard-coded. "Snapshot" = all columns of all rows of the table, keyed by PK.
+
+| Case | Fixture / arrangement | Action | Expected outcome |
+|---|---|---|---|
+| (1) successful transition | seed; RNG `Random(S1)` | call until it returns `False`; snapshot `orders` before/after **each** call | each `True` call: exactly one row differs; `rules.is_allowed_transition(old, new)`; `updated_ts` after > before; `order_id`, `customer_id`, `product_id`, `quantity`, `unit_price`, `total_amount`, `payment_method`, `is_gift`, `order_ts` unchanged; row count 120; `customers`/`products` snapshots unchanged. Across the run, the observed `(old, new)` pairs cover all 5 lifecycle edges for the pinned seed `S1` (the engineer picks and documents a seed that does) |
+| (2) oldest-open pick | seed + `UPDATE orders SET order_ts = '2025-11-01 00:00:00+00' WHERE order_id = 1120` (a `NEW` order that is now the oldest open order but has the highest id). Expected pool `P` = the first `OLDEST_OPEN_POOL` open orders by (`order_ts`, `order_id`) = {1120, 1094, 1095, 1097, 1099}; 1101 is 6th | 50 single-call trials with seeds 0…49, restoring the starting state between trials (re-seed or restore the changed row) | every changed `order_id` ∈ `P`; 1101 and later are never changed; the union of the picked ids = `P` (all five reachable; deterministic for these seeds). This proves the `ORDER BY order_ts, order_id LIMIT K` path, not just id order |
+| (3) final statuses never change | seed (96 final rows); `Random(S1)` | drain run as in (1) | the loop ends after ≤ 45 `True` calls + 1 `False`; the 96 originally final rows are identical (all columns) afterwards; a row is never changed again once it reached a final status; at the end every order is final |
+| (4) no open order | seed + `UPDATE orders SET status = 'DELIVERED' WHERE status = ANY('{NEW,PAID,SHIPPED}')` (or the end state of (3)) | one call | returns `False`; snapshots of all 3 tables unchanged (incl. `updated_ts`); **no** `status change skipped` WARNING (this is the "no candidate" path, not a guard miss); `rng.getstate()` unchanged (no random draw) |
+| (5) guard miss | seed; a **second autocommit connection** B to the same test database; the hook wraps `simulator.rules.choose_oldest_open` (`unittest.mock.patch(..., wraps=...)`): it calls the real function, then B runs and commits `UPDATE orders SET status = <successor of old>, updated_ts = '2030-01-01 00:00:00+00' WHERE order_id = <chosen>`, then returns the chosen row. B commits **before** the guarded `UPDATE`, so there is no lock wait; under `READ COMMITTED` (server default) the guard re-checks the newest committed row and matches 0 rows | (5a) `advance_status()`; (5b) same hook + `rules.pick_event` patched to `"advance_status"`, then `tick()` | (5a) returns `False`; one WARNING on logger `simulator.simulation`, `status change skipped for order <id>: status is no longer <old>`; the raced row holds **B's** values (status and `updated_ts` 2030-01-01), so the simulator did not overwrite it; all other rows unchanged; 120 rows. (5b) **pins Task 1 nit 1**: `tick()` returns `True` because it falls back to `new_order`; 121 rows; the new row has `order_id` 1121 (identity after the seed's max), status `NEW`, `order_ts = updated_ts`; the raced row still holds B's values |
+| (6) same seed → same sequence | seed loaded fresh before each run (`db.reset_tables` + `ensure_table`, in the test database only) | run A: `Random(S)`, drain, record `[(returned, order_id, old, new), …]` from the snapshot diffs (not from log text; `updated_ts` excluded); run B: new `Random(S)` instance, fresh data, same; run C: `Random(S')` with fixed `S' ≠ S` | `seqA == seqB`, length ≥ 24; `seqC != seqA`, deterministic for the pinned seeds. This fixes R2-3: two separate RNG instances over real data, and proof that the sequence depends on the seed |
+
+**Isolation rule (binding):**
+1. **Unit of isolation = a database the test run owns, on a disposable PostgreSQL 16 server**
+   (`postgres:16.16-trixie`, the stack's version). A separate *schema* is not possible without changing runtime
+   code: `db.SCHEMA = "public"` is hard-coded and `simulation.py` uses unqualified table names (issue I6).
+2. Connection settings come only from **test-specific** variables (names → ADR 0006), never from `POSTGRES_*` / `.env`;
+   the credentials are throwaway. The test refuses the stack's server (`postgres:5432` in the platform network, or the
+   published `POSTGRES_HOST_PORT`).
+3. At session start the test checks that `public.customers`, `public.products` and `public.orders` do **not** exist
+   (`to_regclass` is null). If any exists, the test **errors out** (it does not skip, and it does not drop anything),
+   because a database it did not create is a misconfiguration that must be visible (R13).
+4. Between cases it drops only its own three tables (`db.reset_tables` in its own database). At the end, the database
+   or the container is removed: no leftover container, volume or database (AC19).
+5. No database configured, or `psycopg` not importable → `skipped` with a reason (F14). Assertion messages contain ids
+   and statuses only, never names or emails.
+
+### Issues for the analyst / architect (approved blocks not changed)
+
+| # | To | Issue | Proposal |
+|---|---|---|---|
+| I1 | analyst | AC15's `git diff main -- simulator/*.py …`: in a git pathspec, `*` also matches `/`, so `simulator/*.py` includes `simulator/tests/*.py`. The diff can **never** be empty once F14 adds its test file | replace with E0 (D1): `':(exclude)simulator/tests'` + a separate `--name-status` check that shows only `A` lines |
+| I2 | analyst | AC15 checks only code paths. F13's "no data-contract change" needs the runtime evidence C1–C8, and the static set misses `data/`, `spark/conf/` and `spark/jars.lock` (these change writes or DDL without touching `*.py`) | add E0 and "B0/B1 fingerprints C1, C3, C5, C6 equal" to AC15's expected output |
+| I3 | analyst / orchestrator | The Task 5 release recorded no schema fingerprints. B0 can only be captured from the running Task 5 stack, so it is lost once Build redeploys or AC3 runs `down -v` | capture B0 at the **start of Build**, before any Task 6 deploy; store it with the release evidence |
+| I4 | analyst | AC9 expects "stale-but-expected or stale" for a stopped simulator. Per D2 the data lines show `OK idle`, and the exit code is `1` only because of the `simulator` service line. Also, `SIM_MAX_EVENTS` reached must give exit code `0` | align AC9's expected text; optionally add an AC9 step with `SIM_MAX_EVENTS` (status `rc=0`, all data lines `OK idle`) |
+| I5 | analyst | F7 / block 4 define freshness as "age of the last spark progress line / last `gold run status=ok`". Progress lines are written only when `input>0`, so their age has no meaning in quiet periods and for the sparse tables | F7 should refer to D2 (backlog + progress age, checkpoint offsets vs. Kafka watermark; gold = `agg_daily_sales` WRITE commit, log line as an allowed equivalent) |
+| I6 | analyst | F14 allows "a small fixture set", and the brief speaks of a "database/schema it owns". A subset can change the inferred DDL, and schema isolation is impossible (`db.SCHEMA` hard-coded) | F14: full seed + in-test arrangement, isolation per database (D4); add case (5b) (`tick()` fallback); case (2) needs the arranged `order_ts` row |
+| I7 | architect | D2 needs, without a JVM: Kafka high watermarks + the timestamp of one heartbeat record (a Python Kafka client, e.g. the consumer image), MinIO object reads (`mc`), Docker/Connect state, all within ≤ 30 s including one 15 s re-sample; the Delta log must not be listed in full | ADR 0006: the mechanism, and whether exit code `2` (UNKNOWN only) is kept |
+| I8 | architect / data-engineer | *(verify)* Debezium PG heartbeats keep coming during a quiet window, and Kafka record timestamps are `CreateTime` | Build probe: simulator stopped 60 s, heartbeat offsets still rise ≈ every 10 s. If not, `cdc heartbeat` threshold = 3 × the observed maximum gap |
 
 ---
 
@@ -301,17 +489,17 @@ print("services=%d bad=%d" % (len(c["services"]), bad))'; }
 | AC6 | **Docker daemon restart** (Q7 = a; three-step hand-off, the **agent never runs sudo**) | **Step 1 – agent prepares and records the pre-state:** stack healthy and streaming ≥ 5 min; `make status > <scratch>/pre-status.txt; echo rc=$?`; `docker inspect -f '{{.Name}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' $(docker compose ps -aq) > <scratch>/pre-inspect.txt`; `make cdc-status`; `KCLI kafka-get-offsets.sh --topic 'shop\.public\..*' --time -1`; `systemctl is-enabled docker`; the orchestrator then asks the Head of Data to run the command and waits. **Step 2 – Head of Data:** `date -u +%FT%TZ; sudo systemctl restart docker` and tells the orchestrator the printed time `T0` (optional instead: a real host reboot, same evidence). **Step 3 – agent collects the evidence** (no command typed between step 2 and the first poll result other than read-only ones): poll `docker compose ps -a` every 10 s up to 5 min after `T0`; `docker inspect -f '{{.Name}} {{.State.Status}} {{.RestartCount}} {{.State.OOMKilled}}' $(docker compose ps -aq)`; `make cdc-status`; `docker compose logs --since 10m spark gold connect \| grep -cE 'ERROR\|Exception'` (read the lines); `make status`; quiet-window reconciliation; `make test` | step 1: `pre-status` `rc=0`, `systemctl is-enabled docker` → `enabled` (recorded; if not, README prerequisite applies); step 3: all `StartedAt` later than `T0` (the restart really happened); all long-running services `(healthy)` within ≤ 5 min after `T0` with **no state-changing command typed** (watchdog actions allowed and logged); `make status` `rc=0`; one-shots still `Exited (0)` and did not re-run destructively; connector + task `RUNNING`; per-service restart counts recorded (a few exit-and-restart cycles while dependencies come up are allowed; no crash loop after 5 min); 0 OOM; reconciliation exact; `make test` ALL PASS. The release report records `T0`, who ran the command, pre/post inspect files and whether a real reboot was also done |
 | AC7 | **Failure-mode matrix on the final stack** (re-run, existing ACs referenced) | (1) `docker compose restart postgres` (T2 AC15); (2) `docker compose stop postgres`, 90 s, `start postgres` (T2 AC23); (3) `restart kafka schema-registry` (T5 AC16c); (4) `restart connect` (T2 AC13); (5) `restart minio` (T5 AC16b); (6) spark hard kill with a batch in flight (T5 AC15) then `docker compose start spark`; (7) gold run killed (T5 AC15b); after each: wait ≤ 3 min, `docker compose ps`, `make cdc-status`, `make status`; at the end quiet-window reconciliation + T5-AC13 (no window twice) | every row back to healthy + flowing ≤ 3 min, `make status` `rc=0`; row (2): the task is `RUNNING` again ≤ 2 min after Postgres is healthy with **no command typed**, and the watchdog logged its detection and restart lines (`make cdc-restart` stays the documented manual fallback); row (6) the release states whether the kill hit a batch in flight; end: 0 gaps, 0 duplicates in bronze, silver = PG, no window twice |
 | AC8 | **Watchdog does not hide real failures** (F4) | `docker compose logs <watchdog>` over the AC7 run; force a persistent failure on a scratch connector or by keeping Postgres stopped > N × backoff (mechanism per ADR 0006); `docker compose ps <watchdog>` | one line per detected failure and per restart attempt, none while everything is RUNNING (or only a periodic heartbeat line, ADR); after N failed attempts for the same failure: one `ERROR` line naming connector, task and Connect's error class, no further restarts until the state changes; never restarts a RUNNING task; footprint ≤ 64 MB (`docker stats`) |
-| AC9 | **Status overview** (F7) | `time make status; echo rc=$?` on the healthy stack; `docker compose stop consumer; make status; echo rc=$?; docker compose start consumer`; `docker compose stop simulator`, wait 3 min, `make status`, `docker compose start simulator`; `make status \| grep -cF '@example.com'` | healthy: one line per service (state, health, restarts, OOM), inits `exit 0`, connector/task `RUNNING`, freshness per layer within thresholds, `rc=0`, ≤ 30 s; consumer stopped: `rc` ≠ 0 and the consumer line says so; simulator stopped: bronze/silver freshness shown as stale-but-expected or stale (wording per `## Data model`); `0` |
+| AC9 | **Status overview** (F7, statuses and exit codes per `## Data model` D2) | (a) `time make status; echo rc=$?` on the healthy, streaming stack; (b) `docker compose stop consumer; make status; echo rc=$?; docker compose start consumer`; (c) `docker compose stop simulator`, wait 3 min, `make status; echo rc=$?`, `docker compose start simulator`; (d) `SIM_MAX_EVENTS=20 docker compose up -d --force-recreate simulator`, wait until its log shows `reached SIM_MAX_EVENTS` + 3 min, `make status; echo rc=$?`, then `docker compose up -d --force-recreate simulator` and check `docker compose exec simulator env \| grep SIM_MAX_EVENTS` = `SIM_MAX_EVENTS=0`; (e) `make status \| grep -cF '@example.com'` | (a) one line per service (state, health, restarts, OOM), inits `exit 0`, connector `OK`, `cdc heartbeat` `OK`, every bronze/silver/order-flow line `OK flowing` or `OK idle`, `gold (batch)` `OK`, summary line, `rc=0`, ≤ 30 s; (b) the consumer line `DOWN`, `rc=1`, the summary names `consumer`; (c) every bronze/silver/order-flow line `OK idle` (not `STALE`), `cdc heartbeat` `OK`, only the **simulator service line** `DOWN`, `rc=1` because of that line alone; (d) simulator line `OK` with `activity=idle (SIM_MAX_EVENTS reached)`, every data line `OK idle`, `rc=0`; (e) `0` |
 | AC10 | **Limits and log rotation in effect, memory fits** | `docker inspect -f '{{.Name}} {{json .HostConfig.LogConfig}} {{.HostConfig.Memory}}' $(docker compose ps -aq)`; `docker stats` sampler (5 s) during `make test`; `docker inspect -f '{{.Name}} {{.State.OOMKilled}}' $(docker compose ps -aq)` | every container `json-file` with `max-size 10m`, `max-file 3`, `Memory` > 0; new limits (postgres, simulator, connect-init, watchdog) peak < 90 %; existing T5-AC21 limits unchanged and PASS; whole stack max simultaneous ≤ 6 GB; no `OOMKilled=true` |
 | AC11 | **Disk growth measured** | at T0 and T0 + ≥ 1 h of normal running: `docker system df -v \| grep mini-data-platform_`; `MC du --depth 1 local/lake`; per container `docker compose logs --no-log-prefix <svc> \| wc -c` | sizes at both times in the release report; growth per hour and extrapolated per day/week per volume in README "Operations" with the manual action `make lake-optimize` and its recommended cadence (Q8 = a); every container log ≤ 30 MB by construction (AC10) |
 | AC12 | **README "Deploy from scratch" works verbatim** | the release engineer runs AC3/AC4 by copying every command block of the section from the fresh clone; `grep -nE '_To be completed\|comes in Task 6\|Current scope' README.md` | every command runs unedited (placeholders such as `<repo-url>` excepted) and prints what the section says; the section lists all F11 (2) prerequisites incl. minimum versions, disk, host tools; grep finds nothing |
 | AC13 | **README "Architecture" matches compose** | `docker compose config --services \| while read s; do printf '%s %s\n' "$s" "$(grep -c "\`$s\`" README.md)"; done`; compare the table's image:tag, ports, `mem_limit` with `docker compose config --images` / `ps --format '{{.Name}} {{.Ports}}'` | every service ≥ 1; diagram shows simulator → Postgres → Debezium/Connect → Kafka (+ SR) → Spark → MinIO bronze/silver/gold (+ consumer, gold job, init jobs); table values identical to compose |
 | AC14 | **README "Operations" and "Known limitations"** | `grep -nE '^## (Operations\|Known limitations)' README.md`; read; spot-run three runbook rows (e.g. the Postgres-stop row, disk row, reset row) | failure-mode table covers every AC7 row + disk full + `minio-init`/`connect-init` failed + unhealthy service; healthcheck table (F5); maintenance cadence; where state lives; Known limitations has the F11 (5) items; spot-run rows behave as written |
-| AC15 | **No regression** | `make check`; `make unit-test`; `make spark-test`; `make consumer-test`; `make test`; `make test-ac13`; `make test-ac14`; `git diff main -- simulator/*.py consumer/*.py spark/app/ connect/shop-postgres-cdc.json` | all exit 0; `make test` `SMOKE TEST: ALL PASS` (38/38 or more); unit tests: 83 spark + consumer + simulator (46 + the F14 tests) all OK; diff empty (simulator runtime code untouched; F14 adds files only under `simulator/tests/`) |
+| AC15 | **No regression, no data-contract change** (F13, `## Data model` D1) | **Precondition – B0 captured at the very start of Build:** from the currently running Task 5 stack (`main` 9c8b79e images), **before** any Task 6 image or compose change is deployed on it and before AC3's `down -v --rmi local`, record the D1 runtime fingerprints C1 (PG catalog), C2 (topics + configs), C3 (subjects + schema sha256), C5 (per Delta table schema sha256 + `DESCRIBE DETAIL` format/partitionColumns/properties), C6 (`_checkpoints` layout) into `<evidence>/b0/` (structure only, no row values, no secrets). **On the final Task 6 stack:** capture B1 the same way into `<evidence>/b1/`; `diff -r <evidence>/b0 <evidence>/b1`; E0 static check: `git diff --stat main -- simulator ':(exclude)simulator/tests' consumer spark/app spark/conf spark/jars.lock connect/shop-postgres-cdc.json data` and `git diff --name-status main -- simulator/tests`; then `make check`; `make unit-test`; `make spark-test`; `make consumer-test`; `make test`; `make test-ac13`; `make test-ac14` | B0 exists and its timestamp is before the first Task 6 deploy (release report states when and from which images it was taken); `diff -r` prints nothing (C1, C2, C3, C5, C6 equal; the only tolerated C5 difference is the one D1 names – a nullable column at the end from a B0 test history, never from Task 6); E0 first command prints nothing (no change to simulator runtime code, consumer, Spark app/conf/jars, connector config, seed data); E0 second command shows only `A` lines (new F14 test files); all make targets exit 0; `make test` `SMOKE TEST: ALL PASS` (38/38 or more); unit tests: 83 spark + consumer + simulator (46 + the F14 tests) all OK. Changes to `simulator/Dockerfile`, `.dockerignore`, `requirements.txt` only with an ADR 0006 reason and no change to installed runtime dependencies (D1) |
 | AC16 | **CI** (F10) | `ls .github/workflows/`; PR checks of the Task 6 PR (`gh pr checks` or the PR page); `grep -nE 'uses: .+@' .github/workflows/*.yml`; `grep -nE 'secrets\.' .github/workflows/*.yml`; the CI log of the simulator job | one workflow; all checks green on the PR; every action pinned to a version tag or SHA; no `secrets.` reference; the CI log shows the F14 tests **ran** (not skipped) and passed; if ADR 0006 leaves the Spark tests out of CI, the README/ADR says so |
 | AC17 | **Make entry points** | `make help`; `make -n unit-test check` | every target listed with its description; `unit-test` runs the three suites (incl. F14) in containers (no host Python for the simulator tests); `check` offline |
 | AC18 | **No secrets / PII in new outputs** | T5-AC22 extended to the logs of the watchdog, `make status` and `make env` output; `git grep -nF -- "$S"` for each secret read from the container env | `0` everywhere |
-| AC19 | **`advance_status` SQL path under automation, without the stack** (F14) | with the platform stack **stopped** (`docker compose stop`) to prove independence: `make unit-test 2>&1 \| tee <scratch>/ut.log; echo rc=$?`; `grep -E 'test_advance_status_db\|Ran [0-9]+ tests\|OK\|skipped' <scratch>/ut.log`; the simulator suite alone per ADR 0006 (e.g. `make simulator-test`); afterwards `docker ps -a --format '{{.Names}}' \| grep -ci advance`, `docker volume ls -qf dangling=true \| wc -l` vs. before; on a bare host without a database: `python3 -m unittest simulator.tests.test_advance_status_db -v`; `docker compose start` | `rc=0`; the simulator suite reports ≥ 6 new tests (cases (1)–(6) of F14) **run and OK, 0 skipped** inside `make unit-test`; the stack's `pg_data` was not used (stack stopped, its Postgres untouched); no test container or new dangling volume left over; on the bare host the module reports the tests as `skipped` with a reason naming the missing test database or `psycopg` (exit 0); the same tests run and pass in CI (AC16) |
+| AC19 | **`advance_status` SQL path under automation, without the stack** (F14) | with the platform stack **stopped** (`docker compose stop`) to prove independence: `make unit-test 2>&1 \| tee <scratch>/ut.log; echo rc=$?`; `grep -E 'test_advance_status_db\|Ran [0-9]+ tests\|OK\|skipped' <scratch>/ut.log`; the simulator suite alone per ADR 0006 (e.g. `make simulator-test`); afterwards `docker ps -a --format '{{.Names}}' \| grep -ci advance`, `docker volume ls -qf dangling=true \| wc -l` vs. before; on a bare host without a database: `python3 -m unittest simulator.tests.test_advance_status_db -v`; `docker compose start` | `rc=0`; the simulator suite reports ≥ 7 new tests (D4 cases (1), (2), (3), (4), (5a), (5b), (6)) **run and OK, 0 skipped** inside `make unit-test`; (5b) asserts the `tick()` → `new_order` fallback (Task 1 nit 1 pinned); the stack's `pg_data` was not used (stack stopped, its Postgres untouched); no test container or new dangling volume left over; on the bare host the module reports the tests as `skipped` with a reason naming the missing test database or `psycopg` (exit 0); the same tests run and pass in CI (AC16) |
 
 ### Non-functional requirements
 
@@ -331,6 +519,9 @@ print("services=%d bad=%d" % (len(c["services"]), bad))'; }
 - Refresh and latency of the data unchanged (T5: bronze/silver ≤ 30 s, gold ~5 min).
 - Availability: `restart: unless-stopped` for all long-running services; Docker service enabled at boot; automatic
   connector recovery by the watchdog (Q3 = a); table maintenance by hand, `make lake-optimize` (Q8 = a).
+- Build/Release order (orchestrator schedules it): **first step of Build = capture the B0 fingerprints from the running
+  Task 5 stack** (AC15 precondition, `## Data model` D1) – before any Task 6 deploy and before AC3's `down -v`; then
+  Build; Release runs AC3 (fresh clone) → AC4/AC5/AC7 → AC6 hand-off with the Head of Data → B1 + AC15 → `make test`.
 - Monitoring: healthchecks + `make status` (Q5 = a) + logs; **no alerting** (single-user demo; stated in Known limitations).
 - Runbook (devops-engineer → README "Operations" + `docs/handovers/task-6-release.md`): deploy, verify, stop/start,
   status, every AC7 failure row, disk full, init job failed, unhealthy service, maintenance, reset levels
@@ -360,6 +551,7 @@ print("services=%d bad=%d" % (len(c["services"]), bad))'; }
 | R10 | Compose changes for Task 6 break earlier behaviour | regressions | AC15 full regression; F13 scope guard |
 | R11 | CI runner limits (Spark image ~2 GB build, time) | slow or flaky CI | F10: static checks + unit tests only, no full-stack E2E; Spark tests may be left to local `make unit-test` if recorded in ADR 0006 |
 | R13 | F14 test touches a real database: flaky start-up, port clash, or – worst case – runs against the stack's Postgres | false failures; damage to `pg_data` | disposable DB in its own container/project with no published fixed host port (or a random one), wait-for-ready, unique name, cleanup on exit; the test refuses to run against a DB that already contains tables it did not create (ADR 0006); AC19 runs with the stack stopped |
+| R15 | B0 not captured before the Task 6 deploy or AC3's `down -v` (the Task 5 release recorded no fingerprints) | "no data-contract change" (F13) cannot be proven at runtime | B0 capture = first Build step (operations, AC15 precondition); if it is missed, the only fallback is to redeploy `main` 9c8b79e on a scratch project and capture B0 there – costs one extra clean start |
 | R14 | Head of Data not available when the Release reaches AC6 | release blocked or AC6 left out | the orchestrator announces the hand-off early; the rest of the release continues; AC6 is the last state-changing step before `make test` |
 | R12 | Release test matrix is long (fresh clone + AC5–AC7 + `make test` ≈ 2 h) | agent time limits, partial evidence | run long steps in the background (T5 orchestrator lesson); evidence per AC in the release report |
 
@@ -371,11 +563,11 @@ print("services=%d bad=%d" % (len(c["services"]), bad))'; }
 - [x] Block 2 Data needed and availability – have / to build / does not exist; F1–F14 for the gaps only
 - [x] Block 3 Quality and sensitivity – known problems, PII in new outputs, secrets, retention
 - [x] Block 4 Model suggestion – no data-contract change; operational signals and F14 test data for the modeler
-- [x] Block 5 Acceptance and operations – AC1–AC19 with commands and expected output, NFRs N1–N9, runbook items, out of scope, risks R1–R14
+- [x] Block 5 Acceptance and operations – AC1–AC19 with commands and expected output, NFRs N1–N9, runbook items, out of scope, risks R1–R15
 - [x] Upstream exists and is released (Tasks 1–5 PASS, merged to `main` 9c8b79e)
 - [x] Nothing contradicts `docs/TASKS.md` or `CLAUDE.md` (the `:z` deviation from `:Z` is the existing, justified ADR 0001 amendment)
 - [x] Open questions Q1–Q10 answered by the Head of Data (2026-11-28)
-- [ ] `## Data model` filled by the data-modeler
+- [x] `## Data model` filled by the data-modeler (D1 no-change contracts + evidence, D2 freshness signals, D3 inventory, D4 F14 test data; issues I1–I8)
 - [ ] ADR 0006 by the data-architect
 
 ## Head of Data decisions (2026-11-28)
