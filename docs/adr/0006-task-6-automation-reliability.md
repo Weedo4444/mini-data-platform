@@ -573,6 +573,7 @@ tags, the tmpfs list and the log4j change, the F3 `depends_on`, `make env` via `
 the CI workflow with the pinned checkout SHA and no secrets, the prerequisites table, and the ownership split with B0
 first.
 
-**Rollback:** `git revert` of the Task 6 branch; the Task 5 images are still on the host as `mini-data-platform-spark:task5`
-and `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` (the others rebuild from the reverted tree); `docker compose up -d`
+**Rollback:** `git revert` of the Task 6 branch; the Task 5 images `mini-data-platform-spark:task5` and
+`mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` are reused if still on the host, otherwise (README "Upgrading" lets
+the owner remove `spark:task5`) they rebuild from the reverted tree like the others; `docker compose up -d --build`
 recreates the services. No data migration is involved (F13): volumes, topics, subjects and Delta tables are untouched.

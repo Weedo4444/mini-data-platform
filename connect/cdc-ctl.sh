@@ -34,7 +34,7 @@ log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) cdc-ctl: $*"; }
 # callers treat like any other non-2xx answer (retry), because Connect is often "up" before its herder is ready.
 # Bounded per-request time: a hung TCP connection must not eat the whole retry budget.
 http() {
-    _out=$(curl -sS --connect-timeout 5 --max-time 60 -w '\n%{http_code}' "$@" 2>&1) || true
+    _out=$(curl -sS --connect-timeout 5 --max-time "${HTTP_MAX_TIME:-60}" -w '\n%{http_code}' "$@" 2>&1) || true
     HTTP_CODE=$(printf '%s\n' "$_out" | tail -n 1)
     HTTP_BODY=$(printf '%s\n' "$_out" | sed '$d')
     case "$HTTP_CODE" in
@@ -258,6 +258,8 @@ cmd_watch() {
         exit 2
     fi
 
+    # A REST call must end well inside stop_grace_period (10 s): the TERM trap only runs once curl returns.
+    HTTP_MAX_TIME=8
     trap 'exit 0' TERM INT
     log "watch: started connector=$CONNECTOR_NAME interval=${WATCHDOG_INTERVAL_SEC}s max_attempts=$WATCHDOG_MAX_ATTEMPTS backoff_max=${WATCHDOG_BACKOFF_MAX_SEC}s db=$db_host:$db_port"
 

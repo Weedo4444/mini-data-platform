@@ -695,8 +695,8 @@ Not needed for a fresh clone (see [Deploy from scratch](#deploy-from-scratch)).
   detached (they become dangling; remove them with `docker volume rm <id>` if you like). A fresh `up` never creates
   them any more. The old local images are no longer referenced and can be removed:
   `docker image rm mini-data-platform-simulator:latest mini-data-platform-connect:latest mini-data-platform-consumer:latest mini-data-platform-spark:latest mini-data-platform-spark:task5`.
-  Rollback: check out the previous release and `docker compose up -d` (Task 5 used `mini-data-platform-spark:task5`;
-  no data migration is involved).
+  Rollback: check out the previous release and `docker compose up -d --build` (rebuilds the Task 5 images, e.g.
+  `mini-data-platform-spark:task5`, if you removed them; no data migration is involved).
 - **MinIO access keys still at the public defaults (security, do this once).** `make env` never touches an existing
   `.env`. If yours still has `MINIO_ROOT_USER=admin` or `SPARK_S3_ACCESS_KEY=spark-lake` (from `.env.example`),
   replace both by hand with random values: alphanumerics, ≥ 3 characters, different from each other. The pinned MinIO
@@ -813,7 +813,7 @@ Kafka's sparse preallocated index files) is recorded in the Task 6 release repor
   secret**, via the unsigned-trailer streaming `PutObject` / `PutObjectPart` / Snowball path. The fix exists only in
   the commercial MinIO AIStor. Mitigation: random access keys from `make env` (never the `.env.example` defaults; see
   [Upgrading](#upgrading-an-existing-stack)), loopback-only ports, synthetic data. Accepted residual risk (Head of Data,
-  Task 6 B1 = a): a local process or container that can read `.env` (mode 600) or the container env. The build needs
+  Task 6 B1 = a): a local process or container that can read `.env` (mode 600), the container env or the `minio-init` log (it names the Spark access key, not the secret). The build needs
   GitHub and `proxy.golang.org`.
 - **Unhealthy containers are not restarted automatically.** Docker only restarts containers that exit. A hung but
   running service shows `(unhealthy)` in `docker compose ps` and in `make status`; restart it by hand (no autoheal

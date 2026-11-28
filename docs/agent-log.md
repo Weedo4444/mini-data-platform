@@ -593,3 +593,15 @@ Format:
 - Done: devops integration found that `make status` can only exit 0 or 2 (GNU make maps every failing recipe to 2).
   Reworded spec D2 note and AC9 (b)/(c): `make status` rc=2, the script `infra/status/status.py` called directly rc=1.
   No code change; `status.py` already returns 0/1/2 as D2 defines.
+
+## 2026-11-28 – code-reviewer – Task 6 review round 1
+- Done: reviewed `main...HEAD` against spec F1–F14/AC1–AC19 and ADR 0006. Ran make check, make status,
+  make simulator-test, the bare-host skip check, the VOLUME/tmpfs comparison and the E0 diffs. Verdict APPROVE,
+  0 blocking, 7 nits (+2 orchestrator items, both nits). Report: `docs/handovers/task-6-review.md`.
+- What went wrong: the integration ran with the placeholder MinIO access keys, so the B1 random-key path is unproven.
+  Fix: AC3/AC4 in Release with count-only evidence.
+
+## 2026-11-28 – orchestrator – Task 6 review nits (trivial)
+- Fixed N1 (watch-mode REST timeout 8 s < stop_grace_period 10 s, `connect-init` keeps 60 s; watchdog recreated,
+  healthy, stops in 0.3 s with exit 0), N2 (AC8 wording), rollback wording in README/ADR, `minio-init` log named in the
+  README residual-risk sentence. N3/N6/N7 go to Release; N4/N5 + masking the minio-init key go to the backlog.
