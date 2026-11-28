@@ -710,3 +710,12 @@ Format:
   before T0 by the af8dbc9 deploy). Recorded as a deviation; it turned R-A into the hung-drain worst case, which
   still passed, so no third restart was requested.
 - Handover to: Head of Data (merge approval), then orchestrator to open the PR so AC16 (CI) can run.
+
+## 2026-11-28 – code-reviewer – Task 6 review round 2 (release fix delta bf8b21c..dbd8dec)
+- Done: reviewed af8dbc9 + dbd8dec against ADR 0006 R3/R4. `make check`-equivalent pipeline rc 0; ran 29 synthetic
+  `stop_grace_period` values and 5 restart policies through `infra/compose_check.py` (boundaries, Go durations, unset,
+  unparseable fail closed, on-failure exemption); mapped the journal container ids to services with `docker inspect`;
+  checked the R-A/R-B durations against the journals; secret-pattern greps on the evidence = 0; `spark/` diff empty.
+  Appended "Round 2" to `docs/handovers/task-6-review.md`. Verdict APPROVE, 0 blocking, 5 nits.
+- What went wrong: the evidence files do not say which container id is spark; verified live instead (nit R2-N4).
+- Handover to: orchestrator (commit), Head of Data (merge approval), then PR for AC16.

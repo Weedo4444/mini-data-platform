@@ -69,3 +69,42 @@ None.
 - B1 fingerprint and the AC15 diff.
 - N3: capture the `re-armed` line.
 - N6: one sentence in the release report.
+
+## Round 2 (release fix delta) – `git diff bf8b21c..dbd8dec` (af8dbc9 fix + dbd8dec closure)
+
+Reviewer: `code-reviewer`, 2026-11-28. Scope: ADR 0006 release addendum R3/R4 only. Read-only checks: diff read in
+full, `docker compose --env-file .env.example config --format json | python3 infra/compose_check.py` (12 × OK,
+`bad=0`, rc 0), synthetic JSON edge cases piped into the check, `docker inspect` of the live containers, greps of the
+`ac6/rerun-*` evidence.
+
+### Blocking
+None.
+
+### Nits
+| # | Where | Finding |
+|---|---|---|
+| R2-N1 | `infra/compose_check.py:74-76` | An unparseable value (`"35"`, `"35 s"`, `"1.5m"`, `"  "`) fails closed (good) but the message says `> 35s`, which misleads. Also the message contains a comma, so it reads as two items in the comma-joined `MISSING` list (already noted in the agent log). Suggest e.g. `stop_grace_period>35s|unparseable (ADR 0006 R3)` in a later task |
+| R2-N2 | ADR 0006 R3 item 1 (text from bf8b21c) | "No other value changes (postgres/connect/kafka/schema-registry 30 s …)": schema-registry and simulator are actually unset (10 s) and minio is 30 s. No effect on the rule; wording only |
+| R2-N3 | `task-6-release.md:25` | Phase-2 "Changes" bullet still says README "describe[s] the AC6 gap and its workaround"; true historically, but add "(replaced in dbd8dec)" to avoid confusion |
+| R2-N4 | `task-6-release.md` §8a | Container ids are not mapped to services in the evidence. I verified live (`docker inspect`): `c94058140763` = spark (StopTimeout 35), `858107bd51c2` = consumer (15), `954a4e24fdee` = connect (30), `091d3adad5d0` = postgres (30). Name them in the table |
+| R2-N5 | observation, accepted R-Q2 | R-A shows that even a near-steady daemon restart leaves the drain hanging (Kafka stops in parallel), so a daemon restart will usually SIGKILL spark at 35 s. Data-safe (T5-AC7/AC9 exact after R-B); consumer is SIGKILLed at 15 s in both runs too (pre-existing, outside this delta). Backlog candidate, not a blocker |
+
+### R3/R4 checklist
+| Item | Result | Evidence |
+|---|---|---|
+| spark `stop_grace_period: 35s`, comment per R3 | PASS | `docker-compose.yml:504-509`; live StopTimeout 35 |
+| gold `stop_grace_period: 30s`, comment per R3 | PASS | `docker-compose.yml:548-550`; live StopTimeout 30 |
+| No other compose value changed | PASS | diff touches only those two blocks; live: connect/kafka/minio/postgres 30, consumer 15, watchdog 10, SR/simulator unset (10) |
+| Check rule ≤ 35 s, default 10 s if unset, on-failure exempt | PASS | `35s`, `35.0s`, `34s999ms`, `35000ms`, `500ms`, `0.5m`, `10us`, `0s`, unset, `""` → OK; `35.001s`, `35s1ns`, `36s`, `1m0s`, `1m30s`, `1h`, `-1s`, `1m-5s`, `abc`, `35S`, `1e3s` → flagged, rc 1. on-failure exemption cannot hide a long-runner: a non-oneshot with `on-failure` still gets `restart`; `connect-init` with `2m0s` → OK as intended |
+| Test case for the rule | N/A | the check has no test suite (R3 item 2 "if the check has tests") |
+| README: cause, recovery `docker compose up -d`, optional drop-in (3 commands, "not required"), no "open"/workaround | PASS | README L758, L848-866, L455; grep for `Known gap`/`pending an ADR`/`start spark` (F5) empty |
+| No change under `spark/app`, `spark/conf`, `spark/tests` | PASS | `git diff --stat bf8b21c..dbd8dec -- spark/` empty; stale comments tracked as F7 backlog |
+| R4 numbers match evidence | PASS | R-A journal 21:29:03.43 → 21:29:39.20 local (+01:00) = 35.8 s ≈ 36 s, spark forced at 35 s; R-B 21:37:25.18 → 21:37:55.52 = 30.3 s; no `Aborting`; no `stopping restart-manager` between `Restoring containers: start.` and `Loading containers: done.` (PIDs 70849, 98291); `rerun-make-test.txt` `SMOKE TEST: ALL PASS`, T5-AC7/AC9 exact |
+| ADR / release report / README consistent | PASS | 36 s / 30.3 s, spark 35 / gold 30, F5 closed, AC6 PASS (re-run) in all three |
+| No secrets in evidence | PASS | `spark-[A-Za-z0-9]{14}` / `admin-[A-Za-z0-9]{14}` = 0 in all 3 files; no password/secret values; T5-AC22 secret counts = 0 |
+| R4 precondition "≥ 5 min healthy" | DEVIATION (accepted) | spark/gold ≈ 1.5 min old at R-A; recorded in §8a; it produced the worst case, which passed |
+
+AC6: **PASS** (re-run). AC16 stays PENDING until the PR exists.
+
+### Verdict (round 2): **APPROVE**
+No point was requested twice; nothing to escalate. Merge still needs the Head of Data's approval and green CI (AC16).
