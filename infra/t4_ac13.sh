@@ -7,19 +7,33 @@
 #   offset  2    same with schema v2 = v1 + nullable `note` at the end of the Value record    -> schema id B != A
 #   offset  3    raw text value "not-avro" (key k0)                                          -> quarantine magic_byte
 #   offset  4    tombstone (key k1, value null)                                              -> counted, dropped
-# then runs the job once (`compose run`, SPARK_TRIGGER=availableNow, LAKE_ROOT/CHECKPOINT_ROOT under /data/t4test, so
-# the service's output and checkpoints are never touched) and checks rows, quarantine and log lines.
-# Cleanup (always, also on failure): topic, subject (soft + permanent), /data/t4test.
+# then runs the job once (`compose run`, SPARK_TRIGGER=availableNow, LAKE_ROOT/CHECKPOINT_ROOT under the scratch prefix
+# s3a://<bucket>/t5test/, so the service's tables and checkpoints are never touched) and checks rows, quarantine and
+# log lines. Task 5 AC24: the output is Delta on MinIO, so this also proves schema evolution on a Delta append
+# (bronze `note` column via mergeSchema).
+# Cleanup (always, also on failure): topic, subject (soft + permanent), the scratch prefix t5test/ in MinIO.
 # Not part of `make test`: it creates and deletes a topic and a subject (`make test-ac13`).
-# One-shot containers only (AVRO producer from the SR image, spark-sql from the spark image), never `exec` into a
-# running JVM service (Task 3 F10 / spec R12).
+# One-shot containers only (AVRO producer from the SR image, spark-sql from the spark image, mc from the MinIO image),
+# never `exec` into a running JVM service (Task 3 F10 / spec R12).
 #
-# Environment: COMPOSE (default "docker compose"). Needs bash, docker compose, python3 on the host.
+# Environment: COMPOSE (default "docker compose"), BUCKET (default: S3_BUCKET from the environment, else the S3_BUCKET
+# line of .env, else lake – the same precedence as infra/smoke_test.sh and compose). Run from the repo root. Needs bash,
+# docker compose, python3 on the host.
 set -u
 
 COMPOSE="${COMPOSE:-docker compose}"
+# Only the S3_BUCKET line of .env is read (the file holds secrets); quotes, CR, ` # comment` stripped like compose does.
+env_bucket() {
+    [ -f .env ] || return 0
+    sed -n 's/^[[:space:]]*S3_BUCKET[[:space:]]*=[[:space:]]*//p' .env | tail -n 1 \
+        | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' | tr -d "\r\"'"
+}
+BUCKET="${BUCKET:-${S3_BUCKET:-$(env_bucket)}}"
+BUCKET="${BUCKET:-lake}"
 TOPIC=t4test.public.orders
 SUBJECT=$TOPIC-value
+SCRATCH="t5test"
+ROOT="s3a://$BUCKET/$SCRATCH/lake"
 TMP=$(mktemp -d)
 
 KCLI() { local tool=$1; shift; $COMPOSE exec -T -e KAFKA_HEAP_OPTS=-Xmx128m kafka /opt/kafka/bin/$tool --bootstrap-server kafka:29092 "$@"; }
@@ -30,7 +44,8 @@ AVRO_PRODUCE() { $COMPOSE run --rm --no-deps -T --entrypoint kafka-avro-console-
 SQL() { $COMPOSE run --rm --no-deps -T --entrypoint /opt/spark/bin/spark-sql spark \
   --master 'local[1]' --driver-memory 512m --conf spark.ui.enabled=false \
   --conf spark.sql.session.timeZone=UTC -S -e "$1" 2>/dev/null; }
-SPARK_SH() { $COMPOSE run --rm --no-deps -T --entrypoint sh spark -c "$1"; }
+# Spec helper MC (ADR 0005 section 2): mc in a one-shot container of the MinIO image, root login from its env.
+MC() { $COMPOSE run --rm --no-deps -T --entrypoint mc-local minio-init "$@"; }
 
 topic_exists() { KCLI kafka-topics.sh --list 2>/dev/null | grep -qx "$TOPIC"; }
 
@@ -38,19 +53,20 @@ cleanup() {
     KCLI kafka-topics.sh --delete --topic "$TOPIC" >/dev/null 2>&1
     SR -X DELETE "http://localhost:8081/subjects/$SUBJECT" >/dev/null 2>&1
     SR -X DELETE "http://localhost:8081/subjects/$SUBJECT?permanent=true" >/dev/null 2>&1
-    SPARK_SH 'rm -rf /data/t4test' >/dev/null 2>&1
+    # Only the scratch prefix; the lake tables (bronze/ silver/ gold/ _checkpoints/) are never touched.
+    MC rm --recursive --force "local/$BUCKET/$SCRATCH/" >/dev/null 2>&1
 }
 finish() {
     cleanup
     sleep 3
     left_topics=$(KCLI kafka-topics.sh --list 2>/dev/null | grep -c '^t4test' || true)
     left_subjects=$(SR http://localhost:8081/subjects 2>/dev/null | grep -o '"t4test[^"]*"' | wc -l)
-    left_dir=$(SPARK_SH 'test -e /data/t4test && echo yes || echo no' 2>/dev/null | tr -d '\r')
-    echo "cleanup: t4test topics left=$left_topics, t4test subjects left=$left_subjects, /data/t4test exists=$left_dir"
+    left_objects=$(MC ls --recursive "local/$BUCKET/$SCRATCH/" 2>/dev/null | wc -l)
+    echo "cleanup: t4test topics left=$left_topics, t4test subjects left=$left_subjects, objects left under $BUCKET/$SCRATCH/=$left_objects"
     rm -rf "$TMP"
     # A leftover is a FAIL even after a PASS verdict: it would shift the offsets of the next run and pollute
-    # `make topics` / `make subjects` (spec AC13 expects no t4test entry after cleanup).
-    if [ "$left_topics" != 0 ] || [ "$left_subjects" != 0 ] || [ "$left_dir" != no ]; then
+    # `make topics` / `make subjects` / the lake (spec AC13/AC24 expect no t4test/t5test entry after cleanup).
+    if [ "$left_topics" != 0 ] || [ "$left_subjects" != 0 ] || [ "$left_objects" != 0 ]; then
         echo "FAIL AC13 cleanup incomplete"
         exit 1
     fi
@@ -108,16 +124,16 @@ printf 'k0|not-avro\nk1|NULL\n' | $COMPOSE exec -T -e KAFKA_HEAP_OPTS=-Xmx128m k
     --property parse.key=true --property 'key.separator=|' --property null.marker=NULL || exit 1
 
 echo "---- 5. one-shot availableNow run of the job on the scratch topic and a fresh root"
-$COMPOSE run --rm --no-deps -T -e SPARK_TOPICS=$TOPIC -e LAKE_ROOT=/data/t4test/lake \
-    -e CHECKPOINT_ROOT=/data/t4test/cp -e SPARK_TRIGGER=availableNow -e SPARK_DRIVER_MEMORY=512m \
+$COMPOSE run --rm --no-deps -T -e SPARK_TOPICS=$TOPIC -e LAKE_ROOT="$ROOT" \
+    -e CHECKPOINT_ROOT="s3a://$BUCKET/$SCRATCH/cp" -e SPARK_TRIGGER=availableNow -e SPARK_DRIVER_MEMORY=512m \
     spark >"$TMP/t4-ac13.log" 2>&1
 rc=$?
 echo "rc=$rc"
 grep -E ' (INFO|WARNING|ERROR) ' "$TMP/t4-ac13.log" | cut -c1-220
 
-echo "---- 6. outputs"
-SQL "SELECT kafka_offset, order_id, note, typeof(note), kafka_value_schema_id, cdc_op, is_amount_ok, unix_micros(order_ts) FROM parquet.\`/data/t4test/lake/changes/orders\` ORDER BY 1" >"$TMP/changes.tsv"
-SQL "SELECT kafka_offset, quarantine_reason_code, quarantine_reason FROM parquet.\`/data/t4test/lake/quarantine/orders\` ORDER BY 1" >"$TMP/quarantine.tsv"
+echo "---- 6. outputs (Delta on MinIO: $ROOT)"
+SQL "SELECT kafka_offset, order_id, note, typeof(note), kafka_value_schema_id, cdc_op, is_amount_ok, unix_micros(order_ts) FROM delta.\`$ROOT/bronze/orders\` ORDER BY 1" >"$TMP/changes.tsv"
+SQL "SELECT kafka_offset, quarantine_reason_code, quarantine_reason FROM delta.\`$ROOT/bronze/quarantine/orders\` ORDER BY 1" >"$TMP/quarantine.tsv"
 echo "-- changes:"; cat "$TMP/changes.tsv"
 echo "-- quarantine:"; cat "$TMP/quarantine.tsv"
 echo "-- log lines:"; grep -E 'unmapped column|tombstones' "$TMP/t4-ac13.log" | cut -c1-200

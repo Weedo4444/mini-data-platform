@@ -325,3 +325,201 @@ Format:
 - What I did: I passed the artefacts between stages, and the Head of Data approved Specify (Q1–Q10 = a) and Design. Build ran in parallel (disjoint files, ADR 0004 §10). The live run found an AC17 memory blocker, fixed by the devops-engineer (MALLOC_ARENA_MAX=2, 768m), and three design deviations, which the architect accepted as ADR §14 A1–A3. Review round 1 was APPROVE with 8 nits; N1–N7 went back to the data-engineer and I made N8 (ADR text). Round 2 was APPROVE. The release clean start PASSed (AC1–AC23). My own trivial edits: spec status/decisions, the spec addendum, the transform.py comment (A1 nit), the ADR 768m text (N8), and AC7 `collect_list` → `collect_set` (release leftover 5).
 - Problems / fixes: (1) The API usage limit interrupted two agents; I resumed them with no lost work. (2) My sed for the transform.py comment hit the wrong line; I corrected it with an exact edit and amended the commit. (3) The data-engineer redeployed before running the unit tests, so spark crash-looped for ~3 min; `tests/test_main.py` was added and AC4 showed 0 gaps and 0 duplicates afterwards.
 - Handover to: Head of Data (merge approval; PR not opened yet).
+
+## 2026-11-27 analyst – task 5
+- What I did: Discover. Task 4 already writes bronze-shaped change rows (`changes/<table>`, raw envelope + `cdc_op` + typed columns, partitioned by `ingest_date`), quarantine and the order-flow aggregate. They go to **local Parquet** on `spark_data` (`/data/lake`), with checkpoints in `/data/checkpoints`, through one `LakeWriter` (path map/root/format; `SPARK_OUTPUT_FORMAT` accepts only `parquet`). Delivery is at-least-once (exactly-once was deferred to Task 5). The Task 5 jar versions are only noted in ADR 0004 §1. There is no MinIO, bucket, init job, silver, gold or README read docs; `.env.example` has unused MinIO placeholders. Specify: wrote the 5-block spec. F1–F13 cover MinIO plus an auto-created bucket, baked Delta/s3a jars, bronze = the Task 4 contract on Delta (append-only), silver MERGE per micro-batch with deletes, gold star schema + KPIs per Task 1 M8/A7, exactly-once writes, the order flow on a Delta source, checkpoints in MinIO and the README read paths. AC1–AC25 use new helpers `D` and `MC` and reuse the Task 2–4 helpers. Also NFRs N1–N8, risks R1–R13 and Q1–Q10. `## Data model` is left as a placeholder.
+- Artefacts: `docs/specs/task-5.md`.
+- Problems / fixes: (1) The CLAUDE.md baseline `minio/minio` may no longer be pullable. Third-party reports say free official images stopped in Oct 2025, but I could not confirm this from an official source, so it is raised as Q8/R1 for the architect to verify instead of being assumed. (2) `RESET_DATA` drops the tables without emitting `d` events, so silver would keep stale old-generation rows, and a lake reset does not help while Kafka still holds them → Q10, and the reconciliation ACs are limited to one key generation. (3) Bronze becomes the long-term history, so `make spark-reset` (which re-reads Kafka, 7 days) would now lose history → runbook warning (AC18). (4) The Task 4 start-up line logs the whole config, which would now include credentials → redaction requirement F12/AC22. I ran nothing against the stack, did not read `.env` and committed nothing.
+- Handover to: Head of Data (answer Q1–Q10, approve Specify), then `data-modeler` (Data model), then `data-architect` (ADR 0005).
+- Update after the Head of Data's answers (2026-11-27): recorded the decisions (Q1, Q3–Q9 = a; Q2 = b; Q10 = a + README "Known limitations"). Gold is now a periodic batch service (~5 min, `make gold`) with idempotent, atomic runs (new F6a); the order flow stays streaming. Added F14 (Known limitations + `down -v`), changed AC11, AC12, AC14, AC16–AC23 and AC25, added AC15b and AC26. Status READY.
+- Modeler issues (2026-11-27): I1, F5 now points to the L5 MERGE rule (G1 ∨ G2, `cdc_is_snapshot` in silver), and AC23 and R4 follow it. I2, AC11 expects dims = silver + 1 (`-1` unknown member) and 0 fact rows with key `-1`. I3, AC12 checks `cancellation_rate` as decimal(5,4), HALF_UP. I5, AC12 counts purged orders with `count_if(is_purged)`. I4, no AC uses the old `date` column. I did not touch the Data model section.
+- ADR 0005 alignment (2026-11-27): applied the §13 notes. AC1 now checks the local image tag `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` and the `--version` output of `minio`/`mc`. `MC` uses `--entrypoint mc-local`. `make gold` stops the service, runs once and restarts it, and a skipped run exits 0 (F6a, AC15b, AC17). Also aligned with the ADR: MinIO built from source (F1, F2, discovery, N1, R1, Q8 outcome), console login from `.env` (no fixed `admin` user), `$CKPT` = `lake/_checkpoints`, `spark_data` removed (AC5), memory limits (N4), and the Spark secret env name in AC22. Ticked the ADR 0005 item in the DoR.
+
+## 2026-11-27 data-modeler – task 5
+- What I did: Stage 3 Design – model. Checked the spec (5 blocks, Q1–Q10 decided, READY). Replaced the `## Data model` placeholder with L1–L14: table catalogue with paths, grain, keys, history rule, writer and partitioning (bronze `ingest_date` only); bronze = Task 4 S3/S4/S6 unchanged on Delta with `delta.appendOnly=true`; silver contracts (business columns + `order_date`/`is_final_status` + a 7-column lineage block incl. `cdc_is_snapshot`), `upper(trim(country))` as the only cleaning; the silver MERGE rule (in-batch reduction by highest `kafka_offset`, guard G1 `s.cdc_lsn > t.cdc_lsn` OR G2 "streamed change after a snapshot row", delete/ignore clauses, idempotency, unit test cases); gold dims with natural keys + unknown member `-1`, masked `customer_name` initials, no email; `dim_date` 2024-01-01…2027-12-31 extended to the fact's order dates (1 461 rows today); `fact_orders` = silver orders ∪ purged orders from bronze `d` rows (anti-join), with `is_purged`, `revenue_amount`, `cdc_lsn`; `agg_daily_sales` formulas (`cancellation_rate` decimal(5,4) HALF_UP); gold run = pinned snapshot reads (silver first, then bronze), full overwrite per table in dims→fact→agg order; exactly-once requirements (`txnAppId` from a checkpoint-bound query id); log wording for silver and gold runs; CSV→PG→AVRO→bronze→silver→gold mapping; Delta evolution rules. Ticked the DoR item.
+- Artefacts: `docs/specs/task-5.md` (`## Data model`, DoR item).
+- Problems / mistakes and how they were fixed: (1) The F5 guard `s.cdc_lsn > t.cdc_lsn` alone rejects a change whose transaction started before the snapshot point and committed after it (its change LSN is below the snapshot LSN) → added guard G2 and `cdc_is_snapshot` in silver (issue I1). (2) A constant `txnAppId` plus a deleted checkpoint would make Delta silently skip every write → requirement A1 (query id bound to the checkpoint). (3) Gold reading bronze before silver could lose a purge from both sides → fixed read order (L9). (4) A dropped or orphaned fact for a late customer → unknown member `-1` (AC11 dims = silver + 1, issue I2). (5) I first left a draft remark inside the L13 table and corrected it. Delta behaviours (txn for MERGE, appendOnly vs. OPTIMIZE) are marked *(verify)* for the architect. Nothing run against the stack, `.env` not read, nothing committed.
+- Handover to: data-architect (ADR 0005, A1–A8), analyst/orchestrator (I1–I3, I5), then Head of Data approval after Design.
+
+## 2026-11-27 data-architect – task 5
+- What I did: Stage 3 Design – decision. I wrote ADR 0005 with verdict **APPROVED** and 0 blocking items. Decisions:
+  - **MinIO is built from source (Q8 → c)**, because the official images are gone. The pins are server
+    `RELEASE.2025-10-15T17-29-55Z` (commit 9e49d5e7) and mc `RELEASE.2025-08-13T08-35-41Z` (commit 7394ce0d), built with
+    `golang:1.26.11-alpine3.24` onto `alpine:3.24.4` (both digest-pinned). The same image serves `minio-init`.
+  - **Jars:** the 4 new jars are checksummed in `jars.lock` (9 jars total): delta-spark/delta-storage 3.2.1,
+    hadoop-aws 3.3.4, aws-sdk-bundle 1.12.262. The Delta Python API comes from the jar on PYTHONPATH, with no pip.
+  - **s3a + Delta config** goes in `spark-defaults.conf`. Credentials use `EnvironmentVariableCredentialsProvider`, so
+    the keys never enter any conf.
+  - **Exactly-once:** `txnAppId` = `query.id` + output. The silver MERGE sets the txn SQL confs on the query's cloned
+    session and unsets them in `finally`.
+  - **Gold** is a stdlib scheduler that starts a fresh JVM child per run. `make gold` = stop → one-shot → start.
+  - **Single-writer rule** per Delta table.
+  - **Memory limits:** minio 768m, gold 1536m, spark stays 2g with a pre-approved 2560m, and the metaspace cap goes
+    256m → 384m.
+- Evidence (probes, offline network, removed afterwards):
+  - Docker Hub `minio/minio` and `minio/mc` return 404, and quay.io gives 401/no manifest.
+  - The source build took 1m42s; health, the console and the idempotent `mc admin` user/policy commands work; the
+    scoped key is denied outside `lake`.
+  - Delta 3.2.1 on MinIO: txn-skip works for appends **and** MERGE; appendOnly blocks DELETE but allows mergeSchema,
+    OPTIMIZE and VACUUM; the Delta stream source works with an s3a checkpoint; the cloned sessions are isolated per
+    query.
+  - A batch JVM peaks at 1.08 GiB with 190 MiB of metaspace.
+  - `deltalake` 1.6.6 reads the tables; only `QueryBuilder` exits cleanly.
+- Problems / mistakes and how they were fixed:
+  - (1) The spec assumed the official MinIO tags might still pull. They do not, so Q8's fallback (c) was applied, and
+    the Chainguard free tier was rejected because it serves `:latest` only.
+  - (2) The first Delta probe failed with `No module named delta`. The jar ships the Python package, so it was added to
+    PYTHONPATH, which became a builder rule.
+  - (3) Measuring showed the Task 4 metaspace cap (256m) would be too small, so it was raised before Build instead of
+    after an OOM (the ADR 0004 A3 lesson).
+  - (4) The deltalake pyarrow read aborted at exit (rc 134), so the README must use QueryBuilder.
+  - `.env` was not read and nothing was committed.
+- Handover to: orchestrator → Head of Data (approve Design). Then build in parallel: data-engineer (`spark/app`,
+  `spark/tests`) and devops-engineer (`infra/minio`, Spark image/conf, compose, Makefile, README). Non-blocking notes
+  N-A1..N-A3 go to the analyst.
+
+## 2026-11-27 data-engineer – task 5 (build: spark/app, spark/tests)
+- What I did (ADR 0005 §5, §6, §10; spec L3–L11):
+  - `writer.py` now writes Delta: bronze, quarantine, silver and gold paths. Table creation is guarded by
+    `isDeltaTable` and creates nullable schemas without NOT NULL constraints. Bronze and quarantine get `appendOnly` and
+    `mergeSchema`. Every append is idempotent with `txnAppId=<query.id>:<output>` and `txnVersion=<batchId>`. A
+    duplicate batch that Delta skips is detected by comparing table versions and logged as a WARNING.
+  - New `silver.py` holds the L5 MERGE: dedup by `kafka_offset`, guard G1 ∨ G2, delete on `d`, and `UPDATE *` /
+    `INSERT *` so autoMerge works. The txn confs and autoMerge are set on the batch's cloned session, and the txn keys
+    are unset in `finally`. It logs the L11 silver line with Delta metrics.
+  - `job.py`: query ids are passed to the handlers through a holder plus an event. Write order is quarantine (created
+    lazily) → bronze → silver. `create_tables()` runs before any query starts, and the order flow reads `bronze/orders`
+    as a Delta stream.
+  - `config.py`: `delta` is the only format. With an s3a root, the AWS_* variables must be present, but their values
+    are never read. Added `redact()` and `load_gold_config` (interval ≥ 30, timeout < interval). The module stays
+    stdlib-only.
+  - New `gold.py` (pure builders plus one run), `gold_service.py` (a stdlib scheduler that starts a fresh child per run
+    in its own process group, with timeout and stop handling) and `gold_healthcheck.py`.
+- Tests: 78/78 pass (29 Task 4 tests + 49 new: L5 MERGE cases, txn replay, nullable/guarded creation, appendOnly,
+  gold builders, masking, dim_date, KPIs, determinism, scheduler and healthcheck). I ran them in the existing Task 4
+  image with the Delta jars (SHA-256 = ADR) mounted and `--network none`. I also ran an e2e of
+  `python3 -m app.gold` / `app.gold_service` / the healthcheck on a local lake: skipped → ok v0 → ok v1, config rc 2,
+  SIGTERM rc 0.
+- Problems / mistakes and how they were fixed:
+  - (1) Plain `docker run --network none` could not start the JVM (UnknownHostException), so I added `--hostname
+    localhost`.
+  - (2) The first e2e gold run failed with AnalysisException because the old image has no Delta extension in
+    spark-defaults. Mounting the ADR §3 lines fixed it. This confirms the code depends on devops' conf.
+  - (3) The run-start line and the final line logged two different `started=` values, so one timestamp is now passed
+    through.
+  - Not run: anything on s3a/MinIO or Kafka (the integrated stack is devops' in-flight work).
+- Handover to: orchestrator → devops-engineer (integrated run, AC15/AC17/AC21/AC24) → code-reviewer.
+- data-architect build ruling (2026-11-27): APPROVED `spark.databricks.delta.snapshotPartitions 2` in `spark-defaults.conf` (devops owns the file). The key exists in Delta 3.2.1. Measured gold run 15–16 s vs 24–34 s, identical results. Recorded as a Build addendum in ADR 0005 §3.
+
+## 2026-11-27 devops-engineer – task 5 (build: integrated run, MinIO/compose/Makefile/smoke test)
+- What I did (ADR 0005 §1–§4, §6–§10):
+  - I resumed after the interruption (API limit, then a host reboot). I reviewed my WIP files against the ADR and the
+    spec ACs: `infra/minio/*`, `docker-compose.yml`, `Makefile`, `.env.example`, `spark/Dockerfile`, `spark/conf/*`,
+    `spark/jars.lock`, `infra/smoke_test.sh`, `infra/t4_ac13.sh`, `infra/lake_optimize.py` and `README.md`. All of them
+    were complete: no truncated edit, every F11 target present, and compose, Makefile, README and the smoke test agree.
+    The snapshotPartitions build addendum was already in `spark-defaults.conf`.
+  - Removed my dev-probe leftovers: compose project `t5dev` (2 containers, network `t5dev_platform`, volumes
+    `t5dev_minio_data` and `t5dev_kafka_data`). Removed `mini-data-platform_spark_data` as the documented upgrade step
+    (`down -v` no longer covers it, because compose dropped it). The old dev image IDs had already been replaced by
+    the rebuild.
+  - Clean start: `docker compose down -v && docker compose up -d --build`.
+- Evidence (commands + key output):
+  - Clean start (AC17), times after `down -v` at 22:53:37Z:
+    - `up` returned at +35 s (warm cache); `minio-init` printed `ok bucket=lake spark_user=… policy=lake-rw`.
+    - Spark created 6 Delta tables, then the first bronze + silver batch arrived at +58 s.
+    - The first gold run was `WARNING … status=skipped reason=missing_source`. The next run started 60 s later, and
+      `gold run status=ok … fact_orders:130` came at +98 s.
+    - All services healthy; RestartCount spark/gold = 0.
+    - A second `docker compose up -d` gave `minio-init` Exited (0) with `bucket lake already exists`.
+  - Image identity: `docker compose images spark gold` → one image ID (30c9213340d6). The app/tests/conf sha256 inside
+    the image = the repo.
+  - AC2: jars `delta-spark_2.12-3.2.1`, `delta-storage-3.2.1`, `hadoop-aws-3.3.4` (= `hadoop-client-api-3.3.4`),
+    `aws-java-sdk-bundle-1.12.262`; lock count 9.
+  - AC3: 127.0.0.1:9000/9001; codes 200/200/200.
+  - AC5: `spark_data` count 0; volumes `pg_data minio_data kafka_data`; the start line shows
+    `lake_root=s3a://lake checkpoint_root=s3a://lake/_checkpoints format=delta`.
+  - `make spark-test` in the new image: **Ran 78 tests … OK**.
+  - `make test` run 1 (clean stack): all PASS except T5-AC12 (smoke-test bug, fixed below) and T5-AC22 (env, see
+    Problems). Run 2 (after the AC15/AC15b kills): **36/37 PASS**. T5-AC7 bronze = Kafka exactly (orders n=1671,
+    offsets 0..1670, end 1671). T5-AC9 silver = PG (462 orders, exact sums, µs checksum). T5-AC11 and T5-AC12 PASS.
+    T5-AC21: spark 72.8 %, minio 49.5 %, gold 60.0 %, simultaneous max 4456 MiB (4402 MiB while a gold run was
+    active, 13 gold-active samples), OOMKilled 0. Only T5-AC22 FAILs.
+  - AC15: `stop spark`, 120 s backlog, `start`, then `kill -s KILL` ~1 s after the first silver lines. The checkpoints
+    showed `changes_customers` offsets 34 / commits 33 and `changes_orders` 75 / 74, i.e. **two batches in flight**.
+    After `start`: 0 WARNING/ERROR, batches 34/75 replayed. `_delta_log` txn actions: bronze/orders 84, silver/orders
+    85, agg_order_flow_1m 14, **0 duplicated**. Windows twice in agg_order_flow_1m without DISTINCT: 0. Smoke run 2
+    then gave 0 gaps and 0 duplicates. Bronze history = WRITE only. No "duplicate batch skipped" WARNING appeared, so
+    the kill most likely landed before the replayed batch's bronze commit; the txn-skip path itself is proven by the
+    AC23 unit test.
+  - AC15b: `make gold &`, then `docker kill` of the one-shot ~4 s after `gold run start`. Every gold table was still
+    readable at a committed version. The next two `make gold` runs on a quiet silver were **identical** (fact 389 /
+    26381.76 / purged 30, agg 52 days, dims 61/41/1461).
+  - Second AC15b case, side effect of `make gold` stopping the service mid-run: the service run was SIGTERMed after
+    writing the dims and before fact. It logged `status=failed error=Py4JError`, and the next run was ok.
+  - AC24 (`make test-ac13`): `PASS AC13 A=6 B=9`, `note` NULL/NULL/x via mergeSchema, 1 `magic_byte` row,
+    tombstones=1. Cleanup left 0 topics, 0 subjects and 0 objects under `lake/t5test/`.
+- Problems / mistakes and how they were fixed:
+  - (1) T5-AC12 FAIL `day agg=[20251001 …] fact=[]` was my smoke-test bug. Column 1 of each labelled row is the
+    literal label, so `ORDER BY 1` / `GROUP BY 1` sorted and grouped by a constant (no newest day; a GROUP BY error
+    on fact). Fixed to `ORDER BY 2` / `GROUP BY 2` with a comment, checked by hand (`20261127 164 21 0.1280 13140.54`
+    on both), and it PASSes in run 2.
+  - (2) T5-AC22 FAIL `root_secret: git_files=1`. The `MINIO_ROOT_PASSWORD` in `.env` equals the `.env.example`
+    placeholder (file name found with `git grep -l`; the value was never printed). The check works as designed. It
+    needs the human to set their own value; this is not a code fix.
+  - (3) My first waits for `make test-ac13` matched the script's own `rc=0` line; I switched to waiting on the last line.
+  - (4) Reboot robustness: the old Task 4 `spark` crash-looped after the hard reboot with `Incomplete log file`
+    `file:/data/checkpoints/changes_customers/offsets/359`. The local checkpoint file was written but not flushed to
+    disk. Task 5 removes that failure mode in its known form. Checkpoints and `_delta_log` are now S3 objects, and an
+    object becomes visible only after a complete PUT, so a truncated offsets/commit file cannot appear. The risk is not
+    zero, though: if the host crashes before MinIO's data reaches the disk, a recently acknowledged object (the latest
+    offsets/commit file or Delta commit) could be missing. Spark then re-plans that batch, and the txn appId/version
+    keeps the Delta writes exactly-once. I did not test a reboot in this run.
+  - `.env` was not read and not changed; nothing was committed or pushed.
+- Handover to: orchestrator → Head of Data (set a non-placeholder `MINIO_ROOT_PASSWORD` in `.env`; it takes effect
+  with a clean start), then code-reviewer. Non-blocking for the data-engineer: an interrupted gold run (SIGTERM from
+  `make gold` / `stop gold`) logs ERROR plus a Py4J stack trace; it could be a single `status=failed
+  error=Interrupted` line.
+
+## 2026-11-28 orchestrator – task 5 (resume after interruption)
+- What I did: The Build was interrupted (API limit + host reboot). I saved the working tree as local commit `42715d4` "WIP Task 5 build (interrupted)". I appended `SPARK_S3_ACCESS_KEY` / `SPARK_S3_SECRET_KEY` (random 32-hex secret) to `.env` with `>>`, without reading it, and `docker compose config --quiet` passed. I compared the tree with the spec/ADR 0005 and found the data-engineer done (78/78 tests, logged), and the devops-engineer's files written but never run end to end, with no log entry. I resumed the devops-engineer for the integrated run.
+- Problems / fixes: After the reboot, the old Task 4 `spark` crash-looped on a half-written local checkpoint (`offsets/359 Incomplete log file`). The Task 5 clean start (checkpoints in MinIO, `spark_data` removed) replaced it. T5-AC22 fails only because `.env` still has the `.env.example` placeholder for `MINIO_ROOT_PASSWORD`, which the Head of Data has to change.
+- Handover to: Head of Data (set `MINIO_ROOT_PASSWORD`), then code-reviewer.
+
+## 2026-11-28 code-reviewer – task 5 (review round 1)
+- What I did: I reviewed `git diff main...HEAD` (head `bdaf421`, 33 files) against spec task-5 (F1–F14, F6a, AC1–AC26, L1–L14), ADR 0005 and CLAUDE.md, and wrote `docs/handovers/task-5-review.md`. Verdict **APPROVE**: 0 blocking, 7 nits (data-engineer: Py4J swallows `Terminated(Exception)` → make it `BaseException`; double failed line on a timeout; gold caches the fact, not the fact input. devops-engineer: the L5 "accepted transient" is missing from the README; T5-AC4 runs before the gold one-shot; the T5-AC21 "≥ 3 gold runs" is not counted; `BUCKET` in the Makefile does not follow `S3_BUCKET`). Read-only checks: `docker compose config -q`, image list, `ps`, gold/spark logs, the `_delta_log` txn appIds = the checkpoint `metadata` query ids (bronze, silver, agg_order_flow_1m), spark-sql duplicate checks (flow 14 = 14 windows, bronze/orders 974 = 974 offsets, silver 314 = 314 ids, history only Append), a `mc rm --dry-run` exit code, the image `app/`+`tests/` checksums = HEAD, and `make spark-test` = 78 tests OK.
+- Problems / mistakes and fixes: My first checksum diff of image vs HEAD reported differences, but only the sort order differed; a sorted diff was identical. I dropped one draft nit (VersionTracker) because it needed no action. I did not restart, stop or kill anything, did not read `.env`, and did not commit.
+- Handover to: orchestrator → Head of Data (merge approval). The nits are optional; nit 1 (README L5 line) is a one-liner the orchestrator can do before the release.
+
+## 2026-11-28 devops-engineer – task 5 (review round 1 nits 1, 2-README, 5, 6, 7)
+- What I did: README: added the L5 "known, accepted transient" row under `silver/orders` in the table catalogue (nit 1); reworded the interrupted-gold-run note to a neutral `gold run status=failed …`, harmless, the one-shot rewrites all five (nit 2, README part); documented the AC21 top-up and the bucket resolution in the smoke-test paragraph. `infra/smoke_test.sh`: moved T5-AC4 after the gold one-shot (nit 5); T5-AC21 now counts distinct sampled gold runs (`gold_runs_sampled`) and asserts ≥ `SMOKE_GOLD_RUNS` (default 3). Before the sampler stops, it waits for the gold service's boot run after the quiet window and restarts the idle service until 3 runs are covered (nit 6). Makefile: `BUCKET ?= $(or $(S3_BUCKET),<S3_BUCKET line of .env>,lake)`, the same precedence as compose; `spark-reset` refuses a bucket that does not exist before it stops anything; `make test` passes `BUCKET` to the smoke test, which uses the same resolution when run directly (nit 7).
+- Evidence: `bash -n` OK; `make -n spark-reset` → `local/lake/...`, `S3_BUCKET=otherbkt make -n` → `local/otherbkt/...`; parser tested on fake `.env` files in the scratchpad (plain, quoted, inline comment, CRLF, commented-out, absent); `make spark-reset BUCKET=nope-bucket` → exit 2, "nothing stopped or deleted", spark and gold still running; standalone T5-AC4 on the live stack → PASS (12 tables, 5 checkpoints); `gold_runs_sampled` = 3 on a synthetic sample file, live idle gold = 9.5 MiB (below the 300 MiB threshold).
+- Problems / fixes: the safety check blocked an `rm` of a scratch `.env`. I reran the test without the removal; the dummy file `scratchpad/envtest/.env` (no real values) is still there. The AC21 top-up (it restarts `gold`) was not run live; it is covered by the next clean-start release test. `infra/t4_ac13.sh` still defaults to `lake` when run directly (not in my file scope); `make test-ac13` passes the resolved bucket. The real `.env` was never printed, and nothing was committed.
+- Handover to: orchestrator → clean-start release test (task-5-release.md).
+
+## 2026-11-28 data-engineer – task 5 (review round 1 nits 2, 3, 4)
+- What I did (files: `spark/app/gold.py`, `spark/app/gold_service.py`, `spark/tests/test_gold.py`, `spark/tests/test_gold_service.py`):
+  - Nit 2: `Terminated` is now a `BaseException` (`gold.py:326`). I checked the Py4J 0.10.9.7 source in the image: `ClientServerConnection.send_command` wraps every `Exception` into `Py4JNetworkError` (resend on ERROR_ON_SEND, otherwise `logging.exception` + `Py4JError`), and `GatewayClient.send_command` only re-raises `KeyboardInterrupt`. `main` still catches it (`except BaseException`). After an interrupt it skips `spark.stop()`, because the thread's Py4J connection may still have the interrupted call's answer pending. The JVM exits on the stdin EOF (measured ≤ 1 s), and the scheduler SIGKILLs the group anyway.
+  - Nit 3: on a timeout the scheduler logs `gold run timeout started=… timeout_sec=… duration_ms=…` (ERROR, no `status=`) when the child already reported `failed`; only if the child died without its line does it log `gold run status=failed … error=Timeout`. A child that exits 0 right at the deadline counts as a normal run. `last_ok` is touched only on exit 0 (health timer unchanged).
+  - Nit 4: the fact input S ∪ P is now persisted before anything is derived from it (`gold.py:312`; new `build_star`, `build_gold` unchanged for the tests) and unpersisted in `finally`. Comment fixed.
+- Evidence: unit tests with the working tree mounted into the current image (same command as `make spark-test`): **Ran 83 tests … OK** (78 + 5 new: BaseException check, `main` → one failed line + no `spark.stop`, a real SIGTERM during a blocked `Thread.sleep` Py4J call → `Terminated` after 1.0 s, cache present at the dim_date/fact/agg writes + released, timeout after the child's own line). Contrast: the same probe with `class Terminated(Exception)` → `ERROR:root:Exception while sending command.` + `Py4JError`. E2E on a scratch `file:///tmp/lake` in a throwaway container: ok → SIGTERM at 6 s and at 12 s → each exactly one `ERROR gold run status=failed … error=Terminated duration_ms=…`, rc 1, no traceback, exit 0.04 s / 0.44 s after SIGTERM → next run ok.
+- Problems / fixes: `make spark-test` uses the code baked into the image, so it cannot see the working tree until the release rebuild. I used the same command with `app/` and `tests/` mounted read-only. `infra/smoke_test.sh` does not grep `error=Timeout`/`Py4JError` (only `gold run status=[a-z]+` of the one-shot). Live services not touched, `.env` not read, nothing committed.
+- Handover to: orchestrator → release (rebuild), devops-engineer for the README wording.
+
+## 2026-11-28 code-reviewer – task 5 (review round 2)
+- What I did: I reviewed the nit fixes in `0605dd5..67fde2b` and appended a "Re-review round 2" section to `docs/handovers/task-5-review.md`. Verdict **APPROVE**: N1–N7 all FIXED, 0 blocking, 2 new nits for the devops-engineer. R2-1: `SMOKE_GOLD_WAIT_SEC` 240 s is shorter than run timeout + grace (255 s), and a timed-out boot-run wait still leads to `compose restart gold`, which can interrupt a run (harmless for data). R2-2: `t4_ac13.sh` defaults to `lake` when run directly. I accepted the extra data-engineer change (no `spark.stop()` after an interrupt) after checking PySpark's `atexit.register(killChild)` in the image. Checks: the authors' unit-test command with HEAD `app/`+`tests/` mounted read-only = **83 tests OK**; `make -n lake-ls` with no override, with `BUCKET=`, and with `S3_BUCKET=` resolved the bucket correctly; I read the new T5-AC21 loop for single-writer, overlap and timeout behaviour (not run live).
+- Problems / fixes: none. I did not restart, stop or kill services, did not read `.env`, and did not commit. The running image predates 67fde2b, so the release clean start must rebuild it (`--build`), and the T5-AC21 loop is first proven there.
+- Handover to: orchestrator → Head of Data (merge approval); devops-engineer for the optional R2-1/R2-2.
+
+## 2026-11-28 devops-engineer – task 5 (Release / Operate)
+- What I did:
+  - Fixed the two round-2 nits. R2-1 in `infra/smoke_test.sh`: `SMOKE_GOLD_WAIT_SEC` now defaults to `GOLD_RUN_TIMEOUT_SEC` (env → `.env` line → 240) + 15 s grace + 15 s margin = 270 s. If the wait for the boot run after the quiet window times out, the restart loop is skipped and T5-AC21 FAILs with that reason, so gold is never restarted mid-run. R2-2 in `infra/t4_ac13.sh`: the bucket resolves BUCKET → S3_BUCKET → `.env` line → `lake`. `bash -n` passed on both, and the loop branches were checked with a mock.
+  - Ran the clean-start release test exactly as README "Deploy from scratch" says: `docker compose down -v && docker compose up -d --build`, with no manual step. Times after `down -v`: up returned +35 s, minio-init exit 0 at +18 s, connector RUNNING / connect-init exit 0 at +36 s, all healthy at +37 s, first bronze+silver rows at +58 s, first gold `status=ok` with facts at +99 s. Image code = HEAD (sha256 of 27 files).
+  - `make spark-test`: 83 tests OK. `make test` ALL PASS (38/38) three times: on the clean stack, with `SMOKE_GOLD_RUNS=6` (the restart loop ran 3 times live and only ever restarted an idle service), and after `make spark-reset`. `make test-ac13` PASS (A=6, B=9, 0 leftovers). A second `up -d` was idempotent (both inits exit 0, `PUT skipped`, `bucket lake already exists`). An interrupted gold run logged exactly one `status=failed … error=Terminated` line and no traceback. `make -n spark-reset` shows `local/lake/...`.
+  - Also ran AC13 (3 windows identical to JFLOW), AC14 (p95 9.8 s; gold every 300 s; content lag 0), AC16 (graceful stop, MinIO restart, Kafka/SR restart, all RestartCount 0, then AC7 exact), AC18 (reset → rebuilt from earliest → AC7/9/11 PASS), AC20 (every README reading block) and AC15b idempotence (two runs identical). Wrote `docs/handovers/task-5-release.md`. In README: ticked Task 5, added the measured timings and the R2-1 note, fixed the `lake-ls` comment. Added `.venv-lake/` to `.gitignore`.
+- Problems / mistakes and fixes: (1) My first image-vs-repo checksum diff showed differences, but only the sort order differed (locale); `LC_ALL=C sort` made them identical. (2) In the first `make test`, T5-AC21 already sampled 4 gold runs, so the loop did not run. I forced it with `SMOKE_GOLD_RUNS=6`. (3) `SELECT … FROM (DESCRIBE HISTORY …)` is not supported in Spark 3.5, so I read the gold age from `DESCRIBE HISTORY … LIMIT 1`. (4) README `deltalake` block: I took the keys from the container env instead of `sed .env`, because I may not read `.env`. (5) AC15 (hard kill of the stream) was not re-run; the build-run evidence stands. `.env` was not read; nothing was committed or pushed.
+- Handover to: orchestrator → Head of Data (merge approval of `task-5-delta-lake`).
+
+## 2026-11-28 orchestrator – task 5 (review, release, PR)
+- What I did: Ran `make test` after the Head of Data's own clean start with their passwords: 38/38, T5-AC22 PASS. Ran review round 1 (APPROVE, 7 nits) and sent the nits to the authors in parallel on disjoint files: data-engineer N2–N4, devops-engineer N1, N5–N7. Review round 2 was APPROVE with 2 optional nits, which the devops-engineer fixed before the release clean start (PASS: 38/38 ×3, 83 unit tests, AC24). Committed each stage, pushed the branch and opened PR #5 with the clean-start timeline, test results, not-proven items and known limitations (incl. RESET_DATA).
+- Problems / fixes: The first `make test` exceeded the 600 s foreground limit and was moved to the background; I waited for its notification instead of re-running it. The running image predated the round-1 fixes, so `make spark-test` could not see them until the release rebuild; the authors and the reviewer used a read-only mount of `spark/app` + `spark/tests` instead.
+- Handover to: Head of Data (merge PR #5).

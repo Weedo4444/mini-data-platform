@@ -1,0 +1,12 @@
+#!/bin/sh
+# mc-local – the MC helper of the spec (ADR 0005 section 2):
+#   docker compose run --rm --no-deps -T --entrypoint mc-local minio-init <mc arguments>
+# Sets the alias `local` from the container's root credentials, then runs mc with the given arguments, so nobody
+# needs mc on the host and the password never appears in a URL (MC_HOST_* would need it URL-encoded and can echo it
+# in error texts). The alias config lives in MC_CONFIG_DIR (/tmp, a tmpfs in compose) and dies with the container.
+set -eu
+: "${MINIO_URL:?MINIO_URL is not set}"
+: "${MINIO_ROOT_USER:?MINIO_ROOT_USER is not set}"
+: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is not set}"
+mc alias set local "$MINIO_URL" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+exec mc "$@"

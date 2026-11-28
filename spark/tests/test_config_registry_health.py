@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-from app.config import ConfigError, load_config
+from app.config import ConfigError, load_config, load_gold_config, redact
 from app.healthcheck import check
 from app.registry import RegistryUnavailable, SchemaRegistryClient, StopRequested
 
@@ -44,7 +44,7 @@ class ConfigTest(unittest.TestCase):
             "SPARK_TRIGGER_INTERVAL_SEC": "0",
             "SPARK_WINDOW": "1m",
             "SPARK_LOG_LEVEL": "TRACE",
-            "SPARK_OUTPUT_FORMAT": "delta",
+            "SPARK_OUTPUT_FORMAT": "parquet",
         }
         for name, value in bad.items():
             with self.assertRaises(ConfigError, msg=name) as ctx:
@@ -52,6 +52,47 @@ class ConfigTest(unittest.TestCase):
             self.assertIn(name, str(ctx.exception))
         with self.assertRaises(ConfigError):
             load_config({**BASE, "SPARK_TOPICS": "a.public.orders,b.public.orders"})
+
+    def test_delta_default_and_s3a_credentials_present_but_never_in_config(self) -> None:
+        s3 = {**BASE, "LAKE_ROOT": "s3a://lake/", "CHECKPOINT_ROOT": "s3a://lake/_checkpoints",
+              "AWS_ACCESS_KEY_ID": "spark-lake", "AWS_SECRET_ACCESS_KEY": "s3cr3t-value"}
+        cfg = load_config(s3)
+        self.assertEqual((cfg.output_format, cfg.lake_root), ("delta", "s3a://lake"))
+        line = cfg.summary("3.5.9")
+        self.assertIn("lake_root=s3a://lake checkpoint_root=s3a://lake/_checkpoints format=delta", line)
+        self.assertNotIn("s3cr3t-value", repr(cfg) + line)
+        self.assertNotIn("spark-lake", repr(cfg) + line)
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+            with self.assertRaises(ConfigError) as ctx:
+                load_config({**s3, name: " "})
+            self.assertIn(name, str(ctx.exception))
+            self.assertNotIn("s3cr3t-value", str(ctx.exception))
+        load_config(BASE)  # local roots (tests) need no credentials
+
+    def test_redact(self) -> None:
+        self.assertEqual(redact("url=http://user:pa55@sr:8081/x"), "url=http://***@sr:8081/x")
+        self.assertEqual(redact("fs.s3a.secret.key=abc password: xyz lake_root=s3a://lake"),
+                         "fs.s3a.secret.key=*** password: *** lake_root=s3a://lake")
+        cfg = load_config({**BASE, "SCHEMA_REGISTRY_URL": "http://u:p4ss@schema-registry:8081"})
+        self.assertNotIn("p4ss", cfg.summary("3.5.9"))
+
+    def test_gold_config(self) -> None:
+        env = {"LAKE_ROOT": "s3a://lake", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s3cr3t-value"}
+        cfg = load_gold_config(env)
+        self.assertEqual((cfg.interval_sec, cfg.run_timeout_sec, cfg.master), (300, 240, "local[2]"))
+        self.assertEqual(cfg.summary("3.5.9"), "gold start spark=3.5.9 lake_root=s3a://lake interval_sec=300")
+        bad = [({"GOLD_INTERVAL_SEC": "29"}, "GOLD_INTERVAL_SEC"),
+               ({"GOLD_INTERVAL_SEC": "x"}, "GOLD_INTERVAL_SEC"),
+               ({"GOLD_RUN_TIMEOUT_SEC": "300"}, "GOLD_RUN_TIMEOUT_SEC"),
+               ({"GOLD_INTERVAL_SEC": "60", "GOLD_RUN_TIMEOUT_SEC": "60"}, "GOLD_RUN_TIMEOUT_SEC"),
+               ({"LAKE_ROOT": ""}, "LAKE_ROOT"),
+               ({"AWS_SECRET_ACCESS_KEY": ""}, "AWS_SECRET_ACCESS_KEY")]
+        for override, name in bad:
+            with self.assertRaises(ConfigError, msg=name) as ctx:
+                load_gold_config({**env, **override})
+            self.assertIn(name, str(ctx.exception))
+        self.assertEqual(load_gold_config({**env, "GOLD_INTERVAL_SEC": "120", "GOLD_RUN_TIMEOUT_SEC": "90"})
+                         .run_timeout_sec, 90)
 
     def test_scratch_topic_and_available_now(self) -> None:
         cfg = load_config({**BASE, "SPARK_TOPICS": "t4test.public.orders", "SPARK_TRIGGER": "availablenow"})

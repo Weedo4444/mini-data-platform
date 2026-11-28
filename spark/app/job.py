@@ -1,16 +1,20 @@
 """Query wiring and the foreachBatch handlers (ADR 0004 section 4: five queries, one checkpoint each).
 
-| query                   | source                              | mode   | writes                                         |
-|-------------------------|-------------------------------------|--------|------------------------------------------------|
-| changes_<table> (x3)    | Kafka, one topic each               | append | changes/<t>, quarantine/<t> (+ orders sample)  |
-| order_flow_1m           | file stream on LAKE_ROOT/changes/orders | append | agg/order_flow_1m + console closed windows |
-| order_flow_1m_console   | same file stream                    | update | console only (open windows, demo)              |
+| query                   | source                              | mode   | writes                                              |
+|-------------------------|-------------------------------------|--------|-----------------------------------------------------|
+| changes_<table> (x3)    | Kafka, one topic each               | append | bronze/quarantine/<t>, bronze/<t>, MERGE silver/<t> |
+| order_flow_1m           | Delta stream on bronze/orders       | append | gold/agg_order_flow_1m + console closed windows     |
+| order_flow_1m_console   | same Delta stream                   | update | console only (open windows, demo)                   |
+
+Task 5 (ADR 0005 5.1-5.4): every Delta table the stream writes is created at start-up (quarantine lazily on its first
+rows), and every write is idempotent per (StreamingQuery.id, output, batchId).
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -24,6 +28,7 @@ from .config import Config, table_of
 from .decode import DecodePlan
 from .listener import WindowCounts
 from .registry import SchemaRegistryClient
+from .silver import SilverMerger
 from .transform import (
     KIND_CHANGE,
     KIND_QUARANTINE,
@@ -37,13 +42,47 @@ from .transform import (
     quarantine_output,
 )
 from .typemap import TYPE_MAP
-from .writer import CHANGES, ORDER_FLOW, QUARANTINE, LakeWriter
+from .writer import BRONZE, ORDER_FLOW, QUARANTINE, LakeWriter, VersionTracker, output_label
 
 log = logging.getLogger("spark_job")
 
 ORDER_FLOW_QUERY = "order_flow_1m"
 ORDER_FLOW_CONSOLE_QUERY = "order_flow_1m_console"
 FLOW_QUERIES = frozenset({ORDER_FLOW_QUERY, ORDER_FLOW_CONSOLE_QUERY})
+# The first batch may start before `start()` returns in Python; it waits for the id this long (ADR 0005 5.2).
+QUERY_ID_TIMEOUT_SEC = 120.0
+
+
+class QueryIdHolder:
+    """Hands `StreamingQuery.id` to a foreachBatch handler (ADR 0005 5.2, probe D11).
+
+    The id is the stable txn app id (A1): persisted in the checkpoint, the same across restarts, new after a
+    checkpoint is deleted. `runId` would change on every start and turn every replay into a duplicate. The driver
+    sets it right after `start()`; only the first batch thread can ever wait for it.
+    """
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._id: str | None = None
+
+    def set(self, query_id: str) -> None:
+        self._id = query_id
+        self._event.set()
+
+    def get(self, timeout: float = QUERY_ID_TIMEOUT_SEC) -> str:
+        if not self._event.wait(timeout):
+            raise RuntimeError(f"query id not available after {timeout:.0f} s")
+        assert self._id is not None
+        return self._id
+
+    def app_id(self, output: str, table: str | None = None) -> str:
+        return f"{self.get()}:{output_label(output, table)}"
+
+
+def _start(writer: DataStreamWriter, holder: QueryIdHolder) -> StreamingQuery:
+    query = writer.start()
+    holder.set(str(query.id))
+    return query
 
 
 class NewSchemaVersion(Exception):
@@ -71,7 +110,11 @@ def kafka_stream(spark: SparkSession, cfg: Config, topic: str) -> DataFrame:
 
 # ---- changes_<table> handler -------------------------------------------------------------------------------------
 class ChangesHandler:
-    """foreachBatch handler of one changes_<table> query: classify, resolve unknown ids, write, log (S10)."""
+    """foreachBatch handler of one changes_<table> query: classify, resolve unknown ids, write, log (S10).
+
+    Write order per batch (L10, ADR 0005 5.2): quarantine append -> bronze append -> silver MERGE. A crash between
+    bronze and silver re-runs the batch: bronze is skipped by its txn id, silver runs (its txn was not recorded).
+    """
 
     def __init__(
         self,
@@ -79,11 +122,30 @@ class ChangesHandler:
         writer: LakeWriter,
         registry: SchemaRegistryClient,
         console_rows: int,
+        query_id: QueryIdHolder | None = None,
     ) -> None:
         self.plan = plan
         self.writer = writer
         self.registry = registry
         self.console_rows = console_rows if plan.table == "orders" else 0  # never print customers/products rows
+        self.query_id = query_id or QueryIdHolder()
+        self.silver = SilverMerger(writer, plan.spec, tuple(name for name, _ in plan.unmapped))
+        self.versions = VersionTracker()
+        # Quarantine is created lazily (AC4: "only after the first quarantined row"); cached so the existence check
+        # costs one Delta log lookup per run, not per batch.
+        self._quarantine_exists = False
+
+    def _append(self, frame: DataFrame, output: str, batch_id: int) -> None:
+        """Idempotent append + the optional L11 WARNING when Delta skipped it as an already committed batch."""
+        spark = frame.sparkSession
+        path = self.writer.path(output, self.plan.table)
+        before = self.versions.before(spark, path)
+        self.writer.append(frame, output, self.plan.table, self.query_id.app_id(output, self.plan.table), batch_id)
+        _, committed = self.versions.after(spark, path, before)
+        if not committed:
+            layer = "bronze/quarantine" if output == QUARANTINE else output
+            log.warning("duplicate batch skipped query=%s batch=%d table=%s/%s", self.plan.query_name, batch_id,
+                        layer, self.plan.table)
 
     def _resolve_unknown_ids(self, frame: DataFrame) -> dict[int, str]:
         """Runs BEFORE any write. Returns final quarantine texts for ids that must stay quarantined."""
@@ -136,10 +198,14 @@ class ChangesHandler:
                     )
                 for r in q.groupBy("quarantine_reason_code").count().collect():
                     reasons[r[0]] = r[1]
-                self.writer.write(q, QUARANTINE, self.plan.table)
+                if not self._quarantine_exists:
+                    self.writer.create_table(q.sparkSession, QUARANTINE, self.plan.table, q.schema)
+                    self._quarantine_exists = True
+                self._append(q, QUARANTINE, batch_id)
             if written:
                 changes = changes_output(frame, self.plan, batch_id)
-                self.writer.write(changes, CHANGES, self.plan.table)
+                self._append(changes, BRONZE, batch_id)
+                self.silver.apply(changes, name, self.query_id.app_id("silver", self.plan.table), batch_id)
                 if self.console_rows:
                     print(f"orders sample query={name} batch={batch_id} rows<={self.console_rows}", flush=True)
                     changes.select(*ORDERS_SAMPLE_COLUMNS).orderBy("kafka_offset").show(
@@ -173,10 +239,13 @@ class ChangesHandler:
 
 # ---- order-flow handler ------------------------------------------------------------------------------------------
 class OrderFlowHandler:
-    def __init__(self, query_name: str, writer: LakeWriter | None, windows: WindowCounts) -> None:
+    def __init__(self, query_name: str, writer: LakeWriter | None, windows: WindowCounts,
+                 query_id: QueryIdHolder | None = None) -> None:
         self.query_name = query_name
         self.writer = writer  # None = console only (order_flow_1m_console)
         self.windows = windows
+        self.query_id = query_id or QueryIdHolder()
+        self.versions = VersionTracker()
 
     def __call__(self, batch: DataFrame, batch_id: int) -> None:
         out = aggregate.with_batch_id(batch, batch_id).persist()
@@ -186,7 +255,13 @@ class OrderFlowHandler:
             if n == 0:
                 return
             if self.writer is not None:
-                self.writer.write(out, ORDER_FLOW)
+                path = self.writer.path(ORDER_FLOW)
+                before = self.versions.before(out.sparkSession, path)
+                self.writer.append(out, ORDER_FLOW, None, self.query_id.app_id(ORDER_FLOW), batch_id)
+                _, committed = self.versions.after(out.sparkSession, path, before)
+                if not committed:
+                    log.warning("duplicate batch skipped query=%s batch=%d table=gold/agg_order_flow_1m",
+                                self.query_name, batch_id)
                 label = "closed windows (final)"
             else:
                 label = "open windows (update)"
@@ -222,6 +297,15 @@ class Job:
     def has_order_flow(self) -> bool:
         return any(p.table == "orders" for p in self.table_plans)
 
+    def create_tables(self) -> None:
+        """ADR 0005 5.1 (A3): bronze + silver of every table exist before any query starts, so the order-flow Delta
+        source never starts on a missing path and a first batch of only `d` rows can MERGE. The schemas come from the
+        streaming plans (known before `start()`, no data needed)."""
+        for plan in self.table_plans:
+            bronze_schema = changes_output(self._frames[plan.table], plan, 0).schema
+            self.writer.create_table(self.spark, BRONZE, plan.table, bronze_schema)
+            SilverMerger(self.writer, plan.spec, tuple(n for n, _ in plan.unmapped)).create(self.spark, bronze_schema)
+
     def changes_query_names(self) -> list[str]:
         return [p.query_name for p in self.table_plans]
 
@@ -241,7 +325,8 @@ class Job:
     def start_changes(self) -> list[StreamingQuery]:
         queries = []
         for plan in self.table_plans:
-            handler = ChangesHandler(plan, self.writer, self.registry, self.cfg.console_rows)
+            holder = QueryIdHolder()
+            handler = ChangesHandler(plan, self.writer, self.registry, self.cfg.console_rows, holder)
             w = (
                 self._frames[plan.table]
                 .writeStream.queryName(plan.query_name)
@@ -249,27 +334,27 @@ class Job:
                 .outputMode("append")
                 .foreachBatch(handler)
             )
-            queries.append(self._trigger(w).start())
+            queries.append(_start(self._trigger(w), holder))
         return queries
 
     def start_order_flow(self, include_console: bool) -> list[StreamingQuery]:
         if not self.has_order_flow:
             return []
-        # The file source needs the directory to exist (ADR 0004 P4); an empty one is fine (P5).
-        path = self.writer.ensure_dir(self.spark, CHANGES, "orders")
+        # A8: Delta streaming source on bronze/orders (created by create_tables). No explicit schema (the Delta log
+        # carries it) and no skipChangeCommits: the table is append-only, OPTIMIZE commits are dataChange=false.
+        path = self.writer.path(BRONZE, "orders")
         queries = []
         for name in self.flow_query_names(include_console):
-            source = self.spark.readStream.schema(aggregate.ORDER_FLOW_SOURCE_SCHEMA).format(
-                self.cfg.output_format
-            ).load(path)
+            source = self.spark.readStream.format("delta").load(path)
             flow = aggregate.order_flow(source, self.cfg.window, self.cfg.watermark)
             persisted = name == ORDER_FLOW_QUERY
-            handler = OrderFlowHandler(name, self.writer if persisted else None, self.windows)
+            holder = QueryIdHolder()
+            handler = OrderFlowHandler(name, self.writer if persisted else None, self.windows, holder)
             w = (
                 flow.writeStream.queryName(name)
                 .option("checkpointLocation", self._checkpoint(name))
                 .outputMode("append" if persisted else "update")
                 .foreachBatch(handler)
             )
-            queries.append(self._trigger(w).start())
+            queries.append(_start(self._trigger(w), holder))
         return queries

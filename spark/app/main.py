@@ -80,7 +80,8 @@ class StopFlag:
 
 def _force_exit(signal_name: str) -> None:
     """Last resort: the drain or a query stop hung. Exit before Docker's SIGKILL so the log says why; the checkpoints
-    stay consistent (an interrupted batch is re-run on the next start, at-least-once, ADR 0004 section 5)."""
+    stay consistent (an interrupted batch is re-run on the next start and its Delta writes are skipped by their txn
+    ids, ADR 0005 5.2)."""
     log.error("graceful stop after %s exceeded %.0f s, forcing exit", signal_name, SHUTDOWN_WATCHDOG_SEC)
     for handler in logging.getLogger().handlers:
         handler.flush()
@@ -116,7 +117,7 @@ def _load_decode_plans(cfg: Config, registry: SchemaRegistryClient) -> dict[str,
 
 
 def _stop_queries(queries: list, drain: bool) -> None:
-    """Order-flow queries first (they read the changes files), then changes_*. With drain=True each query is
+    """Order-flow queries first (they read bronze/orders), then changes_*. With drain=True each query is
     stopped between triggers, so a graceful stop never leaves a half-written batch. The drain budget is shared by all
     queries: once it is used up, the remaining queries are stopped at once (stop() interrupts a running batch)."""
     ordered = [q for q in queries if q.name in FLOW_QUERIES] + [q for q in queries if q.name not in FLOW_QUERIES]
@@ -182,7 +183,7 @@ def _await_all(queries: list, stop: StopFlag) -> int | None:
 
 
 def _run_available_now(job: Job, stop: StopFlag, heartbeats: Heartbeats) -> int:
-    # The order flow reads the changes FILES, so it runs after the changes queries finished; the update-mode console
+    # The order flow reads bronze/orders, so it runs after the changes queries finished; the update-mode console
     # query is pointless in a one-shot run (ADR 0004 section 6).
     heartbeats.expect(job.changes_query_names() + job.flow_query_names(include_console=False))
     heartbeats.starting()
@@ -231,6 +232,8 @@ def main() -> int:
         windows = WindowCounts()
         job = Job(spark, cfg, registry, LakeWriter(cfg.lake_root, cfg.output_format), windows)
         job.build(decode_plans)
+        # Before any query starts (ADR 0005 5.1): the order-flow Delta source needs bronze/orders to exist.
+        job.create_tables()
         spark.streams.addListener(HealthListener(heartbeats, windows, FLOW_QUERIES))
         if stop.is_set():
             return 0

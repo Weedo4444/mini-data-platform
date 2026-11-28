@@ -1,8 +1,9 @@
-"""S9 order flow per 1-minute window of commit time, read from the `changes/orders` output (ADR 0004 O6.1/MA8).
+"""S9 order flow per 1-minute window of commit time, read from `bronze/orders` (ADR 0004 O6.1/MA8, ADR 0005 A8).
 
-Chaining on the change-row files instead of re-reading Kafka means the order flow only ever sees rows that passed S7
-(same validation by construction) and the new-schema-id rule lives in exactly one query. A re-written changes file
-after a hard kill carries the same `cdc_lsn`, so the dedup below drops it (ADR 0004 section 5).
+Chaining on the bronze change rows instead of re-reading Kafka means the order flow only ever sees rows that passed
+S7 (same validation by construction) and the new-schema-id rule lives in exactly one query. Since Task 5 the source is
+a Delta stream (schema from the Delta log). Debezium re-sends carry the same `cdc_lsn` under a new offset, so the
+dedup below still drops them.
 """
 
 from __future__ import annotations
@@ -20,11 +21,8 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-# Only the columns S9 needs, plus the `ingest_date` partition column. An explicit schema is mandatory for a streaming
-# file source, and the partition column MUST be in it: on a clean start the source starts on an empty directory (no
-# partitions to discover), the first file then arrives under `ingest_date=...`, and without the column in the schema
-# Spark fails the query with "assertion failed: Invalid batch" (seen live in build; unit test
-# test_source_dir_empty_at_start). The value itself is not used.
+# The bronze columns S9 reads, plus the partition column. Task 5 reads bronze/orders as a Delta stream, which needs no
+# explicit schema; this one is kept as the fixture schema of the unit tests (a minimal bronze/orders table).
 ORDER_FLOW_SOURCE_SCHEMA = StructType(
     [
         StructField("order_id", IntegerType()),

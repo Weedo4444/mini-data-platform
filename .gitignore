@@ -2,6 +2,7 @@
 reference/
 .venv/
 venv/
+.venv-lake/
 __pycache__/
 *.pyc
 .idea/
