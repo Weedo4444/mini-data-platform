@@ -674,3 +674,23 @@ Format:
 - What went wrong: the release report says Spark exited "while no daemon was running"; the journal shows the new daemon
   stopped it. Corrected in the ADR (R1.3).
 - Handover to: Head of Data (R-Q1, R-Q2), then devops-engineer (R3), then Head of Data AC6 re-run (R4).
+
+## 2026-11-28 – devops-engineer – Task 6 Release F5: ADR 0006 R3 implemented (PO approved R-Q1 = a, R-Q2 = accept)
+- Done:
+  - `docker-compose.yml`: spark `stop_grace_period` 60 s → 35 s, gold 40 s → 30 s, WHY comments rewritten (Fedora 45 s
+    systemd stop timeout, restore marks still-alive containers manually stopped, hung drain SIGKILL is txn-id safe).
+    No other values changed.
+  - `infra/compose_check.py`: new rule for every non-`on-failure` service, `stop_grace_period` (Docker default 10 s when
+    unset) ≤ 35 s; parses the Go durations that `compose config` prints (`1m0s`). There is no test suite for
+    compose_check, so no test case was added; the negative case was shown instead (spark temporarily 36 s →
+    `spark MISSING stop_grace_period > 35s (systemd 45 s stop timeout, ADR 0006 R3)`, `make check` rc 2; reverted).
+  - README: cause paragraph in Known limitations, recovery `docker compose up -d`, optional systemd drop-in (3 commands,
+    "optional, not required"), Spark drain line (35 s). AC6 workaround wording kept until the re-run passes.
+  - ADR 0006 addendum verdict records the PO approval; backlog item F7 (stale stop_grace_period comments in
+    `spark/app/main.py` L31, `spark/tests/test_main.py` L48, `spark/app/gold_service.py` L18) added to the release
+    report findings. `spark/` untouched (F13).
+  - Deployed with `docker compose up -d` (spark + gold recreated; one-shots re-ran idempotently, exit 0). StopTimeout:
+    spark 35, gold 30, others ≤ 30 or unset (10). All healthy, `make status` rc 0, `make check` rc 0.
+- What went wrong: nothing; noted that the finding text contains a comma, so it reads as two items in the
+  comma-joined `MISSING` list (cosmetic, message kept as the ADR specifies).
+- Handover to: Head of Data for the AC6 re-run (ADR 0006 R4, `sudo systemctl restart docker`); devops-engineer records.

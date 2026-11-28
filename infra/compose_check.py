@@ -12,12 +12,20 @@ Usage: docker compose --env-file .env.example config --format json | python3 inf
 from __future__ import annotations
 
 import json
+import re
 import sys
 
 # One-shots: exit 0 and must stay exited, so `on-failure[:N]` instead of `unless-stopped`, and no healthcheck.
 ONESHOT = {"connect-init", "minio-init"}
 NETWORK = "platform"
 LOOPBACK = "127.0.0.1"
+# Fedora's systemd gives docker.service 45 s to stop (DefaultTimeoutStopSec) and then aborts dockerd; a container
+# still alive at that point is treated as manually stopped by the next daemon, so unless-stopped never restarts it
+# (ADR 0006 release addendum R1). 35 s leaves 10 s of margin for the daemon's own shutdown work.
+MAX_STOP_GRACE_SEC = 35.0
+DEFAULT_STOP_GRACE_SEC = 10.0  # Docker's default stop timeout when stop_grace_period is unset
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(h|ms|us|µs|ns|m|s)")
+_UNIT_SEC = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "ns": 1e-9}
 
 
 def image_tag_ok(image: str) -> bool:
@@ -29,6 +37,26 @@ def image_tag_ok(image: str) -> bool:
     if "@sha256:" in last:
         return True
     return ":" in last and not last.endswith(":latest")
+
+
+def duration_sec(value: str) -> float | None:
+    """Parse a Go-style duration as printed by `compose config` (e.g. `1m0s`, `35s`); None if unparseable."""
+    value = value.strip()
+    if not value:
+        return None
+    pos, total = 0, 0.0
+    for match in _DURATION_PART.finditer(value):
+        if match.start() != pos:
+            return None
+        total += float(match.group(1)) * _UNIT_SEC[match.group(2)]
+        pos = match.end()
+    return total if pos == len(value) else None
+
+
+def stop_grace_ok(svc: dict) -> bool:
+    raw = svc.get("stop_grace_period")
+    sec = DEFAULT_STOP_GRACE_SEC if raw in (None, "") else duration_sec(str(raw))
+    return sec is not None and sec <= MAX_STOP_GRACE_SEC
 
 
 def findings(name: str, svc: dict) -> list[str]:
@@ -43,6 +71,9 @@ def findings(name: str, svc: dict) -> list[str]:
         hc = svc.get("healthcheck") or {}
         if not hc or hc.get("disable"):
             m.append("healthcheck")
+    if not restart.startswith("on-failure") and not stop_grace_ok(svc):
+        # on-failure containers are not restarted after a daemon restart anyway, so the rule does not apply to them.
+        m.append("stop_grace_period > 35s (systemd 45 s stop timeout, ADR 0006 R3)")
     if not svc.get("mem_limit"):
         m.append("mem_limit")
     lg = svc.get("logging") or {}

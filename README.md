@@ -452,7 +452,8 @@ Needed after:
 - **Delivery.** Exactly once into bronze, silver and `gold/agg_order_flow_1m`: every Delta write of a micro-batch carries
   the query id + batch id (`txnAppId`/`txnVersion`), so a batch re-run after a hard kill (`kill -9`, OOM, power loss) is
   skipped by Delta instead of written twice – no `SELECT DISTINCT` needed any more. A graceful `docker compose stop spark`
-  drains the running batches (up to 60 s).
+  drains the running batches (drain budget 30 s; Docker SIGKILLs a hung drain at `stop_grace_period: 35s`, which is
+  data-safe for the same txn-id reason).
 - **`WARNING quarantine query=… count=<n> reasons=<code>=<n>`** → `n` messages could not become change rows (e.g.
   `magic_byte` = not Confluent AVRO, `avro_decode_error`, `cast_failed`, `unknown_schema_id`); the raw bytes and the
   reason are in `bronze/quarantine/<table>`, the job goes on. Find the cause with
@@ -754,7 +755,7 @@ lines are OK and 2 otherwise (GNU make reports every failure as 2). For the exac
 | `connect-init` exited non-zero | `docker compose logs connect-init` | `make cdc-register` (idempotent) |
 | A service is `(unhealthy)` | `docker compose ps`; `docker compose logs <service>`; table below | Docker does **not** restart unhealthy containers: `docker compose restart <service>` after reading the log |
 | A service restarts in a loop | `docker inspect -f '{{.RestartCount}} {{.State.ExitCode}} {{.State.OOMKilled}}' $(docker compose ps -q <service>)` | exit 2 = configuration (`.env`); OOM = report with `docker stats --no-stream`; see the task runbooks below |
-| Docker daemon restarted / host rebooted | `make status` after ≈ 5 min | auto (needs `systemctl enable docker`): every `unless-stopped` service comes back; services retry until their dependencies are up; the one-shots do not re-run (their results persist); the watchdog heals the connector task. **Known gap (Task 6 release AC6):** if `spark` shows `Exited (1)` and `make status` says `spark DOWN`, its shutdown outlasted systemd's stop timeout and Docker did not restart it: `docker compose start spark` (resumes from the checkpoints, no loss) |
+| Docker daemon restarted / host rebooted | `make status` after ≈ 5 min | auto (needs `systemctl enable docker`): every `unless-stopped` service comes back; services retry until their dependencies are up; the one-shots do not re-run (their results persist); the watchdog heals the connector task. **Known gap (Task 6 release AC6):** if a service shows `Exited` and `make status` says it is `DOWN`, it was still stopping when systemd aborted dockerd, and Docker treated it as stopped by hand (see Known limitations): `docker compose up -d` (idempotent, starts only what is stopped; Spark resumes from the checkpoints, no loss) |
 | `required variable … is missing a value` | – | no `.env`: `make env` |
 | Disk full (`no space left on device`, Postgres/Kafka/MinIO errors) | `df -h /var/lib/docker`; `docker system df`; `docker compose exec -T kafka du -s /var/lib/kafka/data`; `docker compose exec -T postgres du -s /var/lib/postgresql/data`; `make lake-ls` | `make lake-optimize` (VACUUM frees superseded lake files); remove unused images (`docker image prune`); a stopped connector holds ≤ 1 GB of WAL |
 
@@ -844,13 +845,24 @@ So with the weekly `make lake-optimize` the lake stays at about 1–2 weeks of g
   loopback-only, synthetic data.
 - **A container stopped by hand stays stopped** after a Docker daemon restart / reboot (`unless-stopped`), and the
   one-shots `connect-init` / `minio-init` are not re-run then (their results persist in the volumes).
-- **A Docker daemon restart can leave `spark` stopped (Task 6 release AC6, open).** The restart was tested with
-  `sudo systemctl restart docker` (no real host reboot). A restart from steady state recovered by itself. A second
-  restart 66 s later, while Spark was still catching up, did not: Docker stops all containers in parallel, so Kafka went
-  away under a running Spark batch. Spark's drain then hung up to its 50 s cap (`stop_grace_period: 60s`), but systemd
-  allows `docker.service` only 45 s to stop (`TimeoutStopSec=45s` on Fedora). systemd aborted dockerd, Spark exited 1
-  without a daemon running, and the new daemon did not restart it. Workaround: `docker compose start spark`. No data
-  was lost (bronze = Kafka and silver = Postgres afterwards). The fix is pending an ADR decision.
+- **A Docker daemon restart can leave `spark` stopped (Task 6 release AC6, open until the re-run passes).** The
+  restart was tested with `sudo systemctl restart docker` (no real host reboot). A restart from steady state recovered
+  by itself. A second restart 66 s later, while Spark was still catching up, did not. Cause (ADR 0006 release addendum
+  R1): on Fedora, systemd allows `docker.service` only 45 s to stop (`DefaultTimeoutStopSec=45s`) and then aborts
+  dockerd. Docker stops all containers in parallel, Kafka went away under a running Spark batch, and Spark's drain hung
+  past 45 s (its `stop_grace_period` was 60 s then). A container that is still running when dockerd is aborted is
+  stopped by the next dockerd as if by `docker stop`, so `unless-stopped` does not restart it. Fix (ADR 0006 R3): every
+  service's `stop_grace_period` is now ≤ 35 s (spark 35 s, gold 30 s), enforced by `make check`; a hung Spark drain is
+  SIGKILLed at 35 s, which is data-safe (txn ids). Workaround / recovery if a service is still found stopped:
+  `docker compose up -d` (idempotent, starts only what is stopped). No data was lost (bronze = Kafka and silver =
+  Postgres afterwards).
+  **Optional hardening, not required** (the repo alone keeps every stop under 45 s): give dockerd more stop time with a
+  systemd drop-in. It is a host change outside the repo and slows every host shutdown by up to 120 s:
+  ```bash
+  sudo mkdir -p /etc/systemd/system/docker.service.d
+  printf '[Service]\nTimeoutStopSec=120\n' | sudo tee /etc/systemd/system/docker.service.d/10-stop-timeout.conf
+  sudo systemctl daemon-reload
+  ```
 - **No backup** of the volumes; tested only on Linux x86_64; the Spark unit tests in CI build a ≈ 2 GB image without
   cache.
 - **Empty `console-consumer-*` groups** may appear after `make test`; they hold no offsets and expire by themselves.

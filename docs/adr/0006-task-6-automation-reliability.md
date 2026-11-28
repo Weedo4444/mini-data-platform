@@ -32,7 +32,7 @@ The verdict stays **APPROVED**. All checks below were read-only (`docker image i
 
 ## Release addendum (2026-11-28) – AC6 failure F5: daemon restart left `spark` stopped
 
-**Verdict: APPROVED (compose + check + README change below), pending the Head of Data's decision on R-Q1/R-Q2.**
+**Verdict: APPROVED (compose + check + README change below). The Head of Data approved R-Q1 = (a) (compose only; the (b) drop-in is optional README hardening) and R-Q2 = accept on 2026-11-28.**
 All checks were read-only: the docker journal (`journalctl -u docker`, both daemon PIDs), `systemctl show docker`,
 `docker inspect`, `docker info`, and the moby source at the exact running daemon version.
 

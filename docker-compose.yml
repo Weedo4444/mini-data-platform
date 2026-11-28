@@ -501,9 +501,12 @@ services:
       retries: 4
       # JVM start + Schema Registry lookups + Delta table creation + first batches of 5 queries.
       start_period: 120s
-    # The driver drains running micro-batches (up to 30 s per query, stopTimeout 30 s) before it stops: a graceful
-    # stop then writes no duplicates (AC11). 60 s leaves room before SIGKILL.
-    stop_grace_period: 60s
+    # The driver drains running micro-batches (drain budget 30 s) before it stops, so a graceful stop writes no
+    # duplicates (AC11). 35 s keeps every container's stop <= 35 s, under Fedora's 45 s systemd DefaultTimeoutStopSec:
+    # a container still alive when systemd aborts dockerd is treated as manually stopped and never restarted by
+    # unless-stopped (ADR 0006 release addendum R1). A hung drain is SIGKILLed at 35 s; that is data-safe, because an
+    # interrupted batch is re-run and its Delta writes are skipped by their txn ids.
+    stop_grace_period: 35s
 
   gold:
     <<: *service-defaults
@@ -542,8 +545,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 120s
-    # The scheduler forwards SIGTERM to a running child, waits up to 20 s, then SIGKILLs it; 40 s covers both.
-    stop_grace_period: 40s
+    # The scheduler forwards SIGTERM to a running child, waits up to 20 s, then SIGKILLs it; 30 s is that grace plus
+    # margin and stays within the <= 35 s stop rule (systemd 45 s stop timeout, ADR 0006 release addendum R3).
+    stop_grace_period: 30s
 
 networks:
   # No fixed `name:`: compose prefixes it with the project name, so a second stack
