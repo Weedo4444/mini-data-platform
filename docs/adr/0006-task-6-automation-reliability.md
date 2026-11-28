@@ -1,6 +1,6 @@
 # ADR 0006: Task 6 – hardened compose conventions, a gated connector watchdog, a no-JVM `make status`, a scratch-project test database, CI
 
-- Status: accepted – **APPROVED** (re-check 2026-11-28, see "Re-check"); Design approved by the Head of Data 2026-11-28
+- Status: accepted – **APPROVED** (re-check 2026-11-28, see "Re-check"); Design approved by the Head of Data 2026-11-28; release addendum (AC6 F5) APPROVED pending Head of Data R-Q1/R-Q2
 - Date: 2026-11-28
 - Task: 6
 - Author: data-architect (agent), approved by: Head of Data (Design approval, 2026-11-28)
@@ -29,6 +29,134 @@ The verdict stays **APPROVED**. All checks below were read-only (`docker image i
 | A1 | **Image IDs changed after the rename** (spark `840faf647b94` → `24c2c4a1a437`; minio also got a new ID). The cause is that compose writes `com.docker.compose.service` into the image config, so services sharing one tag (spark/gold, minio/minio-init) produce a new config digest | **Confirmed; O6's "same image ID" was wrong.** I checked that `mini-data-platform-spark:task5` (label `service=gold`) and `:1.0.0` (label `service=spark`) have different IDs but an **identical `RootFS.Layers` list**. The `:1.0.0` and `:latest` tags of simulator and consumer share their layers too. I cannot re-check minio's layers because its old ID is no longer on the host; the devops-engineer's check stands. **Rule: F13 / AC15 evidence compares content (the `RootFS.Layers` digests, or the code/conf/jar sha256 as in `infra/fingerprint.sh` C7) and never image IDs or tags.** `infra/fingerprint.sh` complies: it prints image names to stdout only as run metadata (line 338), and none of the B0 evidence files contains an image ID or tag |
 | A2 | `kafka_probe.py` sets `group.id=mdp-status-probe-assign-only` (librdkafka requires one) | **Accepted.** It uses `assign()` only, never `subscribe`, and never commits, so there is no JoinGroup and no OffsetCommit and the broker stores nothing. `make groups` lists only `shop-cdc-printer`. This meets §3's real requirement ("no consumer group is created"); a client-side `group.id` string is not a group. The distinctive name makes it easy to spot if a later change ever commits. Keep `enable.auto.commit=false` explicit |
 | A3 | On the rolling update, compose re-attached the old anonymous volumes under the new tmpfs paths. The fix is `up -d -V --no-deps kafka schema-registry connect`, documented in README "Upgrading" | **Accepted as a one-time upgrade step.** `-V` (`--renew-anon-volumes`) replaces only **anonymous** volumes; the named volumes `kafka_data`/`pg_data`/`minio_data` are kept, so no data is lost. Those 3 services hold no state in their anonymous volumes (empty secrets/config dirs, Connect's unused `/kafka/data`, and `/kafka/logs` with the dropped log file). A fresh clone never needs it. The dangling count rose 17 → **22** (+5 = the 5 volumes found in probe V1). **AC2's `N0` is taken after this step (22 on this host).** The criterion is "no growth across `down` + `up`", not zero. The README's `docker volume rm <id>` (no `prune`) is correct, because pruning could hit other projects. Note: README "Upgrading" also suggests removing `spark:task5`. That is fine, but rollback then rebuilds the Task 5 image from the reverted tree instead of reusing the tag (the Consequences "Rollback" paragraph says the tag is still on the host) |
+
+## Release addendum (2026-11-28) – AC6 failure F5: daemon restart left `spark` stopped
+
+**Verdict: APPROVED (compose + check + README change below), pending the Head of Data's decision on R-Q1/R-Q2.**
+All checks were read-only: the docker journal (`journalctl -u docker`, both daemon PIDs), `systemctl show docker`,
+`docker inspect`, `docker info`, and the moby source at the exact running daemon version.
+
+### R1. Root cause (verified)
+
+Host: Docker Engine **29.10.1** (`docker-ce-29.10.1-1.fc45`, commit `54cd494`), `LiveRestoreEnabled=false`.
+
+1. **The 45 s comes from Fedora, not from Docker.** `docker-ce`'s `docker.service` sets no `TimeoutStopSec`, so it inherits
+   systemd's `DefaultTimeoutStopUSec=45s` (Fedora "Shorter Shutdown Timer"; upstream systemd uses 90 s). Fedora's
+   `/usr/lib/systemd/system/service.d/10-timeout-abort.conf` (package `systemd`) adds `TimeoutStopFailureMode=abort`,
+   so systemd SIGABRTs dockerd when the timeout expires. `KillMode=process` kills only dockerd, so the containerd shims
+   and the containers stay alive.
+2. **The compose stop budget was above 45 s.** dockerd stops all containers in parallel and waits up to each
+   container's `StopTimeout`. Spark's is 60 s (`stop_grace_period`) and gold's 40 s. At T0 (17:19:30Z), Spark was 34 s
+   into its catch-up after restart #1. Kafka went away under a running batch, so the drain hung (`UnknownHostException:
+   kafka`). Postgres and connect were SIGKILLed at their 30 s. systemd aborted dockerd at 17:20:15Z (45 s), while
+   Spark was still alive.
+3. **The decisive step: the new daemon itself stopped Spark and marked it "manually stopped".** The release report says
+   Spark "exited while no daemon was running". The journal shows otherwise. The new dockerd (PID 3056641) logged
+   `Restoring containers: start.` at 17:20:15.43Z and then, at **17:20:15.49Z, `stopping restart-manager`
+   container=467b8279…** (= `mini-data-platform-spark-1`). Spark then exited at 17:20:20.37Z: its own 50 s watchdog,
+   17:19:30 + 50 s, exit 1. In moby `docker-v29.10.1`:
+   - `daemon/daemon.go` L462–486 (restore): a task still alive with live-restore off goes to `shutdownContainer(c)` ("shutting
+     down container considered alive by containerd").
+   - `daemon/kill.go` L80–96: `killWithSignal` calls `ExitOnNext()` (which logs `stopping restart-manager`) and, because the
+     new daemon is **not** shutting down (`!daemon.IsShuttingDown()`), sets **`HasBeenManuallyStopped = true`** and
+     checkpoints it to disk.
+   - `daemon/internal/restartmanager/restartmanager.go` L84: `unless-stopped` restarts only if `!hasBeenManuallyStopped`,
+     so restore's `c.ShouldRestart()` (`daemon.go` L581) is false and Spark is not put on the restart list.
+
+   The rule is: **any container that is still alive when dockerd is aborted is stopped by the next dockerd and is
+   treated like `docker stop`, so `unless-stopped` never restarts it.** Restart #1 (17:18:24Z) did not hit this,
+   because every container had stopped within 30.3 s.
+   - Related upstream report: moby#47792.
+   - The post-recovery `docker inspect` (all `RestartCount` 0, spark `exit=1`, `FinishedAt` 17:20:20.37Z) matches.
+   - The `HasBeenManuallyStopped` flag itself is not in the inspect API, and the manual `docker compose start spark`
+     reset it. It cannot be read afterwards without root (`config.v2.json`). The journal line and the source path are
+     the evidence.
+4. The data path was not at fault. The forced exit is data-safe by design (`spark/app/main.py` `_force_exit`: an
+   interrupted batch is re-run, and its Delta writes are skipped by their txn ids, ADR 0005 §5.2). The release's
+   reconciliation (T5-AC7/AC9 exact) confirms it.
+
+**So the failure needs two conditions together:** (i) the containers' worst-case parallel stop is longer than systemd's
+stop timeout, and (ii) moby's restore path treats a container that is still alive as manually stopped. We cannot change
+(ii). We can remove (i).
+
+### R2. Options
+
+| # | Option | Pros | Cons | Verdict |
+|---|---|---|---|---|
+| a | **Every container's stop budget ≤ 35 s via compose only**: spark `stop_grace_period` 60 s → **35 s**, gold 40 s → **30 s**; the rest are already ≤ 30 s. Docker SIGKILLs Spark at 35 s, so the in-app 50 s watchdog can no longer be reached and is never touched | In-repo, no host change, works on a clean machine. **No code change, so F13 stays intact (no exception needed):** compose is F2 scope. The worst case drops from 60 s to 35 s, 10 s under Fedora's 45 s (restart #1 shows ≈ 0.3 s of daemon overhead) | Spark's normal graceful path (drain budget 30 s, `spark/app/main.py` `DRAIN_BUDGET_SEC`) still fits. A **hung** drain now ends by SIGKILL at 35 s instead of `os._exit(1)` at 50 s. That is data-equivalent (both are a non-graceful exit, txn-id idempotent) but loses the `graceful stop … exceeded` log line (exit 137 instead of 1). The `main.py` comment "below compose's stop_grace_period (60 s)" becomes stale; it is frozen by F13, so it is recorded here and fixed in a later task | **Chosen** |
+| b | Host prerequisite: systemd drop-in `/etc/systemd/system/docker.service.d/10-stop-timeout.conf` with `[Service]` `TimeoutStopSec=120` (one-time `sudo`, `daemon-reload`) | Covers any future slow service; no compose change | A host change outside the repo: a "clean machine" fails AC6 again until the owner does it. It also slows every host shutdown by up to 120 s. Only Fedora-like hosts need it | **Optional hardening**, documented in README, not a prerequisite and not part of AC6 |
+| c | a + b | Belt and braces | (b)'s cons; AC6 would then not show that the repo alone is enough | Not chosen as a requirement (b stays optional) |
+| d | `restart: always` for long-running services | moby restarts `always` containers even when the flag is set (`restartmanager.go` L82), so the system heals itself whatever the timing | Breaks F6 ("a container stopped by hand stays stopped"), the CLAUDE.md convention and `make check` (`infra/compose_check.py` L41). A daemon restart during `make spark-reset` or `make gold` (spark/gold deliberately stopped) would start a second writer while the lake is being reset | Rejected |
+| e | A self-healing sidecar (the watchdog starts `spark` through the Docker socket) | Heals anything | The Docker socket is root-equivalent inside a container; it is a new privileged component | Rejected |
+| f | `live-restore: true` in `/etc/docker/daemon.json` | Containers keep running across a daemon restart | A host change (sudo). It turns AC6 into a no-op instead of proving recovery, and it does not cover a host reboot | Rejected |
+
+Why not a narrow F13 exception to lower `SHUTDOWN_WATCHDOG_SEC` to ≈ 30 s: it would only keep a log line and an exit
+code, and it would reopen the frozen Spark code and AC15's E0 diff for no data or availability benefit. Option (a)
+gets the same 35 s bound without touching code.
+
+### R3. Decision – exact changes (owner: **devops-engineer**; no data-engineer work)
+
+1. `docker-compose.yml`:
+   - spark `stop_grace_period: 35s`. Rewrite the comment above it: the drain budget is 30 s; 35 s keeps every
+     container's stop ≤ 35 s, under Fedora's 45 s `DefaultTimeoutStopSec` (ADR 0006 release addendum R1). A hung drain
+     is SIGKILLed, which is data-safe (txn ids).
+   - gold `stop_grace_period: 30s`. Comment: the scheduler's 20 s child grace + margin, ≤ 35 s rule.
+   - No other value changes (postgres/connect/kafka/schema-registry 30 s, watchdog 10 s, consumer 15 s).
+2. `infra/compose_check.py` (run by `make check` and CI): a new rule for every service whose restart policy is not
+   `on-failure`: `stop_grace_period` (compose default 10 s if unset) **≤ 35 s**, message `stop_grace_period > 35s
+   (systemd 45 s stop timeout, ADR 0006 R3)`. Add one negative test case if the check has tests.
+3. `README.md`:
+   - In the daemon-restart runbook row / Known limitation, explain the cause in one paragraph: on Fedora, systemd
+     allows 45 s; a container still running when dockerd is aborted is not restarted by `unless-stopped`.
+   - Give the recovery command: `docker compose up -d` (idempotent; starts only what is stopped).
+   - Add the optional (b) drop-in with its exact 3 commands, marked "optional, not required".
+   - Remove the AC6 workaround wording once the re-run passes.
+4. No change to `spark/app`, `spark/conf`, `spark/tests` or any data contract. The stale `main.py` comment and the
+   `test_main.py` L48 rationale ("below compose stop_grace_period") go to the backlog for the next task that may
+   touch Spark code.
+
+### R4. AC6 re-run (Head of Data runs `sudo systemctl restart docker`; the devops-engineer records)
+
+Preconditions:
+- The changed compose is deployed (`docker compose up -d`, which recreates spark and gold).
+- `docker inspect -f '{{.Name}} {{.Config.StopTimeout}}' $(docker compose ps -q)` shows every value ≤ 35.
+- `make check` rc 0.
+- The stack is ≥ 5 min healthy and `make status` rc 0.
+
+Steps:
+1. **R-A (steady state):** restart at T0. Read-only polls every 10 s until all are healthy (≤ 5 min).
+2. **R-B (catch-up, the F5 scenario):** wait for spark's `queries started` log line after R-A's recovery, then
+   restart again **≈ 30 s later**, while Spark is still in its first batches. Poll the same way.
+
+Pass for each restart:
+- The journal shows `Daemon shutdown complete`, and the time between `Stopping docker.service` and `Stopped` is
+  **< 45 s**. There is **no** `State 'stop-sigterm' timed out. Aborting`.
+- The new daemon logs **no** `stopping restart-manager` between `Restoring containers: start.` and `Loading
+  containers: done.`
+- All long-running `StartedAt` > T0 and `(healthy)` ≤ 5 min with no command typed. The one-shots are not re-run.
+- `make status` rc 0, connector + task `RUNNING`, `OOMKilled` false.
+- After R-B: `make test` ALL PASS (38/38), with T5-AC7/AC9 exact.
+
+The release report records both stop durations, and the spark exit code at each stop (0 graceful, 137 = SIGKILL after
+35 s; both acceptable).
+
+### R5. Questions for the Head of Data
+
+- **R-Q1:** Is (a) alone acceptable (in-repo, no host change), with (b) only as optional README hardening? The architect
+  recommends yes.
+- **R-Q2:** Do you accept that a hung Spark drain now ends by SIGKILL at 35 s (exit 137, no `forcing exit` log line)
+  instead of the in-app forced exit at 50 s, with the stale code comment deferred because of F13? The architect
+  recommends yes: it is data-equivalent.
+
+Sources:
+- moby `docker-v29.10.1`, all on github.com/moby/moby/blob/docker-v29.10.1/:
+  - `daemon/daemon.go` (restore, L462–486 and L581)
+  - `daemon/kill.go` (L80–96)
+  - `daemon/internal/restartmanager/restartmanager.go` (L46–95)
+  - `daemon/container/container.go` (`ExitOnNext` L418, `ShouldRestart` L547)
+- https://github.com/moby/moby/issues/47792
+- https://fedoraproject.org/wiki/Changes/Shorter_Shutdown_Timer
+- https://docs.docker.com/engine/containers/start-containers-automatically/
 
 ## Verdict (original, 2026-11-28 – superseded by the re-check above)
 

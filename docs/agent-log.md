@@ -657,3 +657,20 @@ Format:
   - I did not tick the README Task 6 box, because AC6 failed.
   - The journal evidence contained the host name; I replaced it with `<host>`.
 - Handover to: orchestrator → data-architect (AC6 fix decision), Head of Data (AC6 re-run), CI on the PR (AC16).
+
+## 2026-11-28 – data-architect – Task 6 Release F5 (AC6 daemon restart) ruling
+- Done: I added a release addendum to ADR 0006 (R1–R5).
+  - Root cause, verified read-only against the journal (both dockerd PIDs), `systemctl show docker` and the moby
+    `docker-v29.10.1` source: Fedora's `DefaultTimeoutStopSec=45s` + `TimeoutStopFailureMode=abort` SIGABRTed dockerd
+    while Spark (60 s stop budget, drain hung on `UnknownHostException: kafka`) was still alive.
+  - The **new** dockerd's restore path then stopped the still-alive Spark (`stopping restart-manager` at 17:20:15.49Z,
+    PID 3056641). Because that daemon was not shutting down, it set `HasBeenManuallyStopped=true`, so `unless-stopped`
+    skipped Spark.
+  - Decision: compose only (spark `stop_grace_period` 35 s, gold 30 s) plus a `make check` rule (≤ 35 s) and README
+    text. No Spark code change, so no F13 exception. The systemd drop-in is optional README hardening.
+    `restart: always`, the socket sidecar and live-restore are rejected.
+  - AC6 re-run: one restart from steady state plus one ≈ 30 s after `queries started`. The daemon stop must take < 45 s,
+    with no abort and no `stopping restart-manager` during restore.
+- What went wrong: the release report says Spark exited "while no daemon was running"; the journal shows the new daemon
+  stopped it. Corrected in the ADR (R1.3).
+- Handover to: Head of Data (R-Q1, R-Q2), then devops-engineer (R3), then Head of Data AC6 re-run (R4).
