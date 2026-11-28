@@ -1,0 +1,12 @@
+/mini-data-platform-cdc-watchdog-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 33554432
+/mini-data-platform-connect-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 1073741824
+/mini-data-platform-connect-init-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 67108864
+/mini-data-platform-consumer-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 268435456
+/mini-data-platform-gold-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 1610612736
+/mini-data-platform-kafka-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 1073741824
+/mini-data-platform-minio-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 805306368
+/mini-data-platform-minio-init-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 268435456
+/mini-data-platform-postgres-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 536870912
+/mini-data-platform-schema-registry-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 805306368
+/mini-data-platform-simulator-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 134217728
+/mini-data-platform-spark-1 {"json-file","Config":{"max-file":"3","max-size":"10m"}} 2147483648

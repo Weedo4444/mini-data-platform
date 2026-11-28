@@ -1,0 +1,23 @@
+kafka                        OK            running healthy restarts=0 oom=false
+postgres                     OK            running healthy restarts=0 oom=false
+schema-registry              OK            running healthy restarts=0 oom=false
+connect                      OK            running healthy restarts=0 oom=false
+cdc-watchdog                 OK            running healthy restarts=0 oom=false
+consumer                     OK            running healthy restarts=0 oom=false
+minio                        OK            running healthy restarts=0 oom=false
+minio-init                   OK            exit 0
+gold                         OK            running healthy restarts=0 oom=false
+simulator                    OK            running healthy activity=active restarts=0 oom=false
+connect-init                 OK            exit 0
+spark                        OK            running healthy restarts=0 oom=false
+connector shop-postgres-cdc  OK            connector=RUNNING task0=RUNNING
+cdc heartbeat                OK            age=4s last=2026-11-28T17:26:01Z offset=167
+bronze/customers             OK flowing    lag=0 batch=59 in_flight=false progress_age=13s delta_version=60 commit_age=11s
+silver/customers             OK flowing    lag=0 batch=59 in_flight=false progress_age=13s delta_version=60 commit_age=8s
+bronze/products              OK flowing    lag=1 batch=55 in_flight=false progress_age=6s delta_version=56 commit_age=4s
+silver/products              OK flowing    lag=1 batch=55 in_flight=false progress_age=6s delta_version=56 commit_age=2s
+bronze/orders                OK flowing    lag=5 batch=132 in_flight=false progress_age=6s delta_version=133 commit_age=4s
+silver/orders                OK flowing    lag=5 batch=132 in_flight=false progress_age=6s delta_version=133 commit_age=2s
+gold/agg_order_flow_1m       OK flowing    backlog=yes batch=135 in_flight=false progress_age=6s
+gold (batch)                 OK            age=15s last_write=2026-11-28T17:25:50Z threshold=660s last=ok fact_orders=426
+status=OK not_ok= checked_at=2026-11-28T17:26:06Z

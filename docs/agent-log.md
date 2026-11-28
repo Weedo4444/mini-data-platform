@@ -636,3 +636,24 @@ Format:
 - Fixed F1: `infra/smoke_test.sh` T5-AC1 now masks `spark_user=` before printing (the access key counts as a secret since B1).
 - README "Check that it works": `connect-init | tail -4` (a fresh deploy logs 201, a harmless 404 retry, 202, RUNNING).
 - Backlog: mask the access key in all 3 `minio-init` lines (F2).
+
+## 2026-11-28 – devops-engineer – Task 6 Release phase 2 (AC6 step 3, AC11, release report)
+- Done: AC6 step 3 after the Head of Data's `sudo systemctl restart docker` (T0 17:19:29Z): read-only polls every 10 s
+  to T0+5 min, then inspect, cdc-status, ERROR/Exception lines, `make status` and the docker journal, all saved in
+  `docs/handovers/task-6-evidence/ac6/post-*`. **AC6 FAIL**: 11 of 12 containers came back by themselves (one-shots
+  not re-run, connector RUNNING, 0 OOM), but `spark` stayed `Exited (1)`. I ran the runbook command
+  `docker compose start spark` at T0+357 s, after which `make status` returned rc 0 and `make test` passed 38/38
+  (bronze = Kafka and silver = PG exactly). The T5-AC1 field now reads `spark_user=<masked>`, with 0 key occurrences.
+  AC11 ran 60 min (real usage): lake ≈ 34–42 MiB/h (≈ 1 GiB/day), Kafka 2 MB/h, PG table data ≈ 0.2 MB/h. The figures
+  are in the README "Maintenance" table. I wrote `docs/handovers/task-6-release.md` and updated the README timings,
+  clean-start figures and the daemon-restart runbook row / Known limitation. I fixed the spec AC3 `data/.gitkeep` wording.
+- What went wrong:
+  - The daemon was restarted twice (17:18:24Z and 17:19:30Z). During the second restart, systemd's
+    `TimeoutStopSec=45s` expired while Spark (60 s `stop_grace_period`, 50 s drain cap) was still draining a batch
+    whose Kafka was already gone. systemd SIGABRTed dockerd, Spark exited 1 with no daemon running, and the new daemon
+    did not restart it.
+  - Fix proposals (not applied; they need an ADR and an F13 exception for the Spark drain cap): keep every container's
+    stop budget below 45 s, and/or a documented `TimeoutStopSec=120` drop-in. Then re-run AC6.
+  - I did not tick the README Task 6 box, because AC6 failed.
+  - The journal evidence contained the host name; I replaced it with `<host>`.
+- Handover to: orchestrator → data-architect (AC6 fix decision), Head of Data (AC6 re-run), CI on the PR (AC16).

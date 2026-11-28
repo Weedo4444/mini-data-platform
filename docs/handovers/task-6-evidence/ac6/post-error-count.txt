@@ -1,0 +1,22 @@
+ERROR|Exception lines since 10m: 88
+     37 connect-1 java.net.UnknownHostException: kafka
+     11 spark-1 java.net.UnknownHostException: kafka
+      6 connect-1 org.apache.kafka.common.errors.DisconnectException
+      6 connect-1 Caused by: java.lang.InterruptedException
+      4 connect-1 org.apache.kafka.common.errors.InterruptException: java.lang.InterruptedException
+      2 spark-1 : java.lang.InterruptedException
+      2 connect-1 org.postgresql.util.PSQLException: FATAL: terminating connection due to administrator command
+      2 connect-1 org.apache.kafka.connect.errors.ConnectException: Failed to stop KafkaBasedLog. Exiting without cleanly shutting down it's producer and consumer.
+      2 connect-1 java.net.UnknownHostException: kafka: Name or service not known
+      1 spark-1 java.net.UnknownHostException: kafka: Temporary failure in name resolution
+      1 spark-1 java.net.UnknownHostException: kafka: Name or service not known
+      1 spark-1 2026-11-28T17:20:20.320Z ERROR graceful stop after SIGTERM exceeded 50 s, forcing exit
+      1 spark-1 2026-11-28T17:20:00.707Z ERROR There was an exception while executing the Python Proxy on the Python Side.
+      1 spark-1 2026-11-28T17:20:00.686Z ERROR There was an exception while executing the Python Proxy on the Python Side.
+      1 gold-1 2026-11-28T17:18:24.493Z ERROR gold run status=failed started=2026-11-28T17:18:13.683Z error=Terminated duration_ms=10810
+      1 connect-1 2026-11-28 17:19:58,353 ERROR  ||  [Consumer clientId=shop-connect-statuses, groupId=shop-connect] Failed to close fetcher with a timeout(ms)=30000   [org.apache.kafka.clients.consumer.inter
+      1 connect-1 2026-11-28 17:19:40,356 ERROR  ||  Graceful stop of task shop-postgres-cdc-0 failed.   [org.apache.kafka.connect.runtime.Worker]
+      1 connect-1 2026-11-28 17:19:31,521 ERROR  Postgres|shop|streaming  Producer failure   [io.debezium.pipeline.ErrorHandler]
+      1 connect-1 2026-11-28 17:18:52,049 ERROR  ||  [Consumer clientId=shop-connect-statuses, groupId=shop-connect] Failed to close fetcher with a timeout(ms)=30000   [org.apache.kafka.clients.consumer.inter
+      1 connect-1 2026-11-28 17:18:34,057 ERROR  ||  Graceful stop of task shop-postgres-cdc-0 failed.   [org.apache.kafka.connect.runtime.Worker]
+      1 connect-1 2026-11-28 17:18:27,604 ERROR  Postgres|shop|streaming  Producer failure   [io.debezium.pipeline.ErrorHandler]

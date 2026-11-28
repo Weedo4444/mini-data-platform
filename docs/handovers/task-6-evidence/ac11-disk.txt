@@ -1,0 +1,112 @@
+# AC11 disk samples (real usage: du -s in the container for Kafka/Postgres, mc du for MinIO; docker system df for comparison only).
+# Window 17:09:09Z-18:09:21Z (3612 s). It includes the AC6 daemon restarts (17:18-17:20Z), Spark down 17:20:20-17:25:26Z and one make test quiet window (17:26-17:35Z).
+=== sample 2026-11-28T17:09:09Z epoch=1795885749
+kafka_du_kb 1576
+postgres_du_kb 47464
+minio_mc_du:
+7.1MiB	1998 objects	lake
+minio_objects 2017
+log_bytes kafka 445588
+log_bytes schema-registry 173907
+log_bytes postgres 10557
+log_bytes simulator 54186
+log_bytes minio 680
+log_bytes minio-init 990
+log_bytes spark 186229
+log_bytes connect 652196
+log_bytes cdc-watchdog 630
+log_bytes connect-init 608
+log_bytes gold 3100
+log_bytes consumer 137913
+system_df:
+mini-data-platform_minio_data                                      1         8.955MB
+mini-data-platform_pg_data                                         1         48.49MB
+mini-data-platform_kafka_data                                      1         1.825GB
+=== sample 2026-11-28T17:24:12Z epoch=1795886652
+kafka_du_kb 2120
+postgres_du_kb 47544
+minio_mc_du:
+13MiB	3222 objects	lake
+minio_objects 3234
+log_bytes kafka 955922
+log_bytes postgres 19657
+log_bytes schema-registry 309379
+log_bytes connect 1214643
+log_bytes cdc-watchdog 1160
+log_bytes consumer 325617
+log_bytes minio 1396
+log_bytes minio-init 990
+log_bytes spark 408274
+log_bytes simulator 113809
+log_bytes connect-init 608
+log_bytes gold 5452
+system_df:
+mini-data-platform_minio_data                                      1         15.2MB
+mini-data-platform_kafka_data                                      1         1.826GB
+mini-data-platform_pg_data                                         1         48.55MB
+=== sample 2026-11-28T17:39:15Z epoch=1795887555
+kafka_du_kb 2620
+postgres_du_kb 47552
+minio_mc_du:
+20MiB	4047 objects	lake
+minio_objects 4059
+log_bytes kafka 972830
+log_bytes schema-registry 358181
+log_bytes postgres 20722
+log_bytes simulator 169962
+log_bytes minio 1396
+log_bytes minio-init 1650
+log_bytes spark 643870
+log_bytes connect 1260643
+log_bytes connect-init 608
+log_bytes consumer 503827
+log_bytes cdc-watchdog 1160
+log_bytes gold 7246
+system_df:
+mini-data-platform_kafka_data                                      1         1.826GB
+mini-data-platform_pg_data                                         1         48.57MB
+mini-data-platform_minio_data                                      1         25.1MB
+=== sample 2026-11-28T17:54:17Z epoch=1795888457
+kafka_du_kb 3140
+postgres_du_kb 47584
+minio_mc_du:
+30MiB	4994 objects	lake
+minio_objects 5006
+log_bytes kafka 972977
+log_bytes schema-registry 387611
+log_bytes consumer 703913
+log_bytes minio 1396
+log_bytes minio-init 1650
+log_bytes gold 8843
+log_bytes spark 934686
+log_bytes postgres 21787
+log_bytes connect 1304161
+log_bytes cdc-watchdog 1160
+log_bytes simulator 232963
+log_bytes connect-init 608
+system_df:
+mini-data-platform_pg_data                                         1         48.6MB
+mini-data-platform_minio_data                                      1         36.39MB
+mini-data-platform_kafka_data                                      1         1.827GB
+=== sample 2026-11-28T18:09:21Z epoch=1795889361
+kafka_du_kb 3664
+postgres_du_kb 63992
+minio_mc_du:
+41MiB	5987 objects	lake
+minio_objects 6001
+log_bytes kafka 972977
+log_bytes schema-registry 417041
+log_bytes minio 1396
+log_bytes minio-init 1650
+log_bytes spark 1228792
+log_bytes postgres 22852
+log_bytes connect 1347006
+log_bytes cdc-watchdog 1160
+log_bytes consumer 905629
+log_bytes simulator 295976
+log_bytes connect-init 608
+log_bytes gold 10443
+system_df:
+mini-data-platform_kafka_data                                      1         1.827GB
+mini-data-platform_pg_data                                         1         65.4MB
+mini-data-platform_minio_data                                      1         48.46MB

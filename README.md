@@ -11,7 +11,7 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 - [x] Task 3 – Kafka + Schema Registry + consumer – [release report](docs/handovers/task-3-release.md)
 - [x] Task 4 – Spark Structured Streaming – [release report](docs/handovers/task-4-release.md)
 - [x] Task 5 – MinIO + Delta Lake – [release report](docs/handovers/task-5-release.md)
-- [ ] Task 6 – Automation & reliability
+- [ ] Task 6 – Automation & reliability – [release report](docs/handovers/task-6-release.md) (AC6 daemon restart open)
 
 ## Architecture
 
@@ -123,13 +123,19 @@ then streaming) and `cdc-watchdog` starts watching it; minio → minio-init (buc
 
 **Expected timings**
 
-| Phase | Warm (images built) | Cold (fresh clone, no project images) |
+Measured in the Task 6 release (`docs/handovers/task-6-release.md`, AC3) on one host (Fedora, 31 GiB RAM, fast
+network). Times count from the `up` command.
+
+| Phase | Warm (`make clean-start`, images built) | Fresh clone, no project images (`docker compose up -d`) |
 |---|---|---|
-| Image build | – | measured in the Task 6 release (AC3) |
-| `up` → all services healthy, inits `Exited (0)` | ≈ 40 s (Task 5 release: +37 s) | ≤ 2 min after the build (target) |
-| connector `RUNNING` | ≈ 35 s | ≤ 2 min after the build (target) |
-| first bronze + silver rows | ≈ 1 min (Task 5 release: +58 s) | ≤ 5 min after the build (target) |
-| first `gold run status=ok` with facts | ≈ 1.5–2 min (Task 5 release: +99 s) | ≤ 12 min after the build (target) |
+| Image build | – | 66 s for all 5 images without any build cache (`docker compose build --no-cache`), ≈ 600 MB downloaded; the pulls of the base images (≈ 10.5 GB on disk: Schema Registry 4.7 GB, Debezium Connect 2.2 GB, Spark 1.9 GB, Postgres, Kafka, Go, Python) come on top on a really new machine |
+| `up` → all services healthy, inits `Exited (0)` | +33 s | +35 s (`up` itself returned at +29 s) |
+| connector `RUNNING` | ≤ +33 s (`connect-init` exits 0 only after `RUNNING`) | +31 s |
+| first bronze + silver rows | +48 s | +51 s |
+| first `gold run status=ok` with facts | +94 s | +97 s |
+
+Disk after the first build: the 5 project images ≈ 5.3 GB (spark 2.4 GB, connect 2.2 GB; they share base layers with
+their base images), build cache several GB (`docker builder prune` frees it), volumes ≈ 60 MB real after 20 min (growth: see [Operations](#operations)).
 
 **Verify**: `make status` (read-only, ≈ 5–30 s; one line per service, connector and lake layer), then `make test`
 (smoke test: PASS/FAIL per check, exit 0 only if all pass). Unit tests need no running stack: `make unit-test`.
@@ -748,7 +754,7 @@ lines are OK and 2 otherwise (GNU make reports every failure as 2). For the exac
 | `connect-init` exited non-zero | `docker compose logs connect-init` | `make cdc-register` (idempotent) |
 | A service is `(unhealthy)` | `docker compose ps`; `docker compose logs <service>`; table below | Docker does **not** restart unhealthy containers: `docker compose restart <service>` after reading the log |
 | A service restarts in a loop | `docker inspect -f '{{.RestartCount}} {{.State.ExitCode}} {{.State.OOMKilled}}' $(docker compose ps -q <service>)` | exit 2 = configuration (`.env`); OOM = report with `docker stats --no-stream`; see the task runbooks below |
-| Docker daemon restarted / host rebooted | `make status` after ≈ 5 min | auto (needs `systemctl enable docker`): every `unless-stopped` service comes back; services retry until their dependencies are up; the one-shots do not re-run (their results persist); the watchdog heals the connector task |
+| Docker daemon restarted / host rebooted | `make status` after ≈ 5 min | auto (needs `systemctl enable docker`): every `unless-stopped` service comes back; services retry until their dependencies are up; the one-shots do not re-run (their results persist); the watchdog heals the connector task. **Known gap (Task 6 release AC6):** if `spark` shows `Exited (1)` and `make status` says `spark DOWN`, its shutdown outlasted systemd's stop timeout and Docker did not restart it: `docker compose start spark` (resumes from the checkpoints, no loss) |
 | `required variable … is missing a value` | – | no `.env`: `make env` |
 | Disk full (`no space left on device`, Postgres/Kafka/MinIO errors) | `df -h /var/lib/docker`; `docker system df`; `docker compose exec -T kafka du -s /var/lib/kafka/data`; `docker compose exec -T postgres du -s /var/lib/postgresql/data`; `make lake-ls` | `make lake-optimize` (VACUUM frees superseded lake files); remove unused images (`docker image prune`); a stopped connector holds ≤ 1 GB of WAL |
 
@@ -772,8 +778,21 @@ restarts an unhealthy container, ADR 0006 Q4 a)
 **Maintenance (manual, no schedule, Q8 a).** `make lake-optimize` stops `spark` + `gold`, compacts bronze and silver
 (`OPTIMIZE`), runs `VACUUM` (7-day retention) on every table and starts both again (≈ 1–3 min). Recommended cadence:
 **once a week** of uptime, or earlier when job starts / queries get slow (10-s micro-batches write ≈ 8 600 small files
-per table per day). Measured growth per volume (real usage via `du -s` / `mc du`, not `docker system df`, which counts
-Kafka's sparse preallocated index files) is recorded in the Task 6 release report (AC11).
+per table per day).
+
+**Measured disk growth** (Task 6 release AC11, 1 h, `normal` simulator mode; real usage via `du -s` / `mc du`, not
+`docker system df`, which shows Kafka's sparse preallocated index files as 1.8 GB while 3.6 MB are used):
+
+| Volume / item | Growth per hour | Per day | Per week | Bound |
+|---|---|---|---|---|
+| `minio_data` (lake) | ≈ 34–42 MiB, ≈ 4 000 objects | ≈ 0.8–1.0 GiB, ≈ 95 000 objects | ≈ 6–7 GiB | none until `make lake-optimize`. `VACUUM` deletes superseded files older than 7 days. The rate rises slowly because gold rewrites its tables every 5 min |
+| `kafka_data` | ≈ 2 MB | ≈ 50 MB | ≈ 350 MB | 7-day retention: levels off at ≈ 350 MB |
+| `pg_data` | ≈ 0.2 MB of table data; the WAL grows in 16 MB segment steps | ≈ 4 MB of data | ≈ 30 MB | WAL recycled at checkpoints; an inactive slot holds ≤ 1 GB |
+| container logs | spark ≈ 1 MB, consumer ≈ 0.8 MB, connect ≈ 0.7 MB, others less | – | – | 30 MB per container (reached after ≈ 1–2 days for spark) |
+
+So with the weekly `make lake-optimize` the lake stays at about 1–2 weeks of growth (≈ 7–14 GiB). Without it, plan for
+≈ 1 GiB per day of uptime. Check with
+`docker compose run --rm --no-deps -T --entrypoint mc-local minio-init du --depth 1 local/lake`.
 
 **Test and check commands.** `make check` (static, offline: compose config, the convention check
 `infra/compose_check.py`, shell and Python syntax, `.env` not tracked), `make unit-test` (simulator incl. the
@@ -794,10 +813,9 @@ Kafka's sparse preallocated index files) is recorded in the Task 6 release repor
   docker compose down -v && docker compose up -d --build     # = make clean-start
   docker compose ps -a                                       # wait until every service is (healthy), *-init Exited (0)
   ```
-  Expected (spec N3; measured values in the Task 5 release report): all services healthy ≈ 1 min after `up` on a warm
-  build cache (the first build adds the image pulls, the jar downloads and the MinIO source build); first bronze rows
-  ≤ 5 min, silver = Postgres ≤ 7 min, first gold run with facts ≤ 12 min. No manual step. Measured at the Task 5
-  release: all healthy +37 s, first bronze/silver rows +58 s, first gold `status=ok` with facts +99 s after `down -v`.
+  Expected (spec N3): first bronze rows ≤ 5 min, silver = Postgres ≤ 7 min, first gold run with facts ≤ 12 min, no
+  manual step. Measured at the Task 6 release (`make clean-start`): all healthy +33 s, first bronze/silver rows +48 s,
+  first gold `status=ok` with facts +94 s (see [Expected timings](#deploy-from-scratch) for the first build).
 - **Gold lags silver** by up to one gold interval (`GOLD_INTERVAL_SEC`, default 5 min, plus the run time ≈ 20–60 s).
   `make gold` refreshes it on demand.
 - **`make spark-reset` loses bronze history older than Kafka's retention (7 days):** the stream rebuilds bronze from
@@ -826,6 +844,13 @@ Kafka's sparse preallocated index files) is recorded in the Task 6 release repor
   loopback-only, synthetic data.
 - **A container stopped by hand stays stopped** after a Docker daemon restart / reboot (`unless-stopped`), and the
   one-shots `connect-init` / `minio-init` are not re-run then (their results persist in the volumes).
+- **A Docker daemon restart can leave `spark` stopped (Task 6 release AC6, open).** The restart was tested with
+  `sudo systemctl restart docker` (no real host reboot). A restart from steady state recovered by itself. A second
+  restart 66 s later, while Spark was still catching up, did not: Docker stops all containers in parallel, so Kafka went
+  away under a running Spark batch. Spark's drain then hung up to its 50 s cap (`stop_grace_period: 60s`), but systemd
+  allows `docker.service` only 45 s to stop (`TimeoutStopSec=45s` on Fedora). systemd aborted dockerd, Spark exited 1
+  without a daemon running, and the new daemon did not restart it. Workaround: `docker compose start spark`. No data
+  was lost (bronze = Kafka and silver = Postgres afterwards). The fix is pending an ADR decision.
 - **No backup** of the volumes; tested only on Linux x86_64; the Spark unit tests in CI build a ≈ 2 GB image without
   cache.
 - **Empty `console-consumer-*` groups** may appear after `make test`; they hold no offsets and expire by themselves.

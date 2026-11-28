@@ -1,0 +1,46 @@
+2026-11-28T17:26:10Z
+PASS AC2
+PASS AC3
+PASS AC4
+PASS AC5
+PASS AC6
+PASS AC7
+PASS AC8
+PASS AC9
+PASS AC10
+PASS AC22
+PASS AC22
+PASS AC22
+PASS AC11
+PASS LIVE
+PASS T3-AC2
+PASS T3-AC3
+PASS T3-AC4
+PASS T3-AC5
+PASS T3-AC6
+PASS T3-AC7
+PASS T3-AC8
+PASS T3-AC11
+PASS T4-AC3
+PASS T4-AC4
+PASS T4-AC5
+PASS T4-AC6
+PASS T4-AC8
+PASS T4-AC10
+PASS T5-AC1
+PASS T5-AC4
+PASS T5-AC7
+PASS T5-AC9
+PASS T5-AC11
+PASS T5-AC12
+PASS T3-AC20
+PASS T4-AC17
+PASS T5-AC21
+PASS T5-AC22
+PASS T5-AC1 minio-init=exited//0 minio=running/healthy/0 | images :latest/bitnami=0, minio image=mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z | minio version RELEASE.2025-10-15T17-29-55Z (commit-id=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a) | mc version RELEASE.2025-08-13T08-35-41Z (commit-i
+PASS T5-AC7 bronze = Kafka exactly (0 gaps, 0 duplicates): customers:n=183,offsets=0..182,end=183,quarantine=0 products:n=168,offsets=0..167,end=168,quarantine=0 orders:n=1994,offsets=0..1993,end=1994,quarantine=0
+PASS T5-AC9 silver = PG | o: 546 546 731850 47360.83 977512299414891542 | os: CANCELLED=54 DELIVERED=487 NEW=2 PAID=1 SHIPPED=2 | c: 60 60 1830 0 | p: 40 40 820 | purged orders left in silver: 0
+SMOKE TEST: ALL PASS
+real	8m51.937s
+make test rc=0
+T5-AC1 init field (post-restart make test, masked by smoke_test.sh): minio-init ok bucket=lake spark_user=<masked> policy=lake-rw; access-key occurrences in the full make test output: 0
