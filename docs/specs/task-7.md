@@ -211,8 +211,264 @@ pattern as the Spark key; the old user is removed by hand, README).
 
 ## Data model
 
-_To be completed by the `data-modeler` (stage 3 Design – model): metric layer (binding definitions of M1–M11),
-freshness signals and thresholds, read set and joins, no-contract-change statement and its evidence._
+| | |
+|---|---|
+| Author | `data-modeler` (stage 3 Design – model), 2026-12-06 |
+| Inputs | Blocks 1–5 and Head of Data decisions Q1–Q9 (incl. the Q4 and Q9 additions); Task 5 `## Data model` L1, L2, L6–L9, L11, L13; Task 4 S9; Task 6 `## Data model` D1 (C1–C8, E0) and D2.3 (gold / order-flow freshness); ADR 0005 §6, §9 and probe D13; `spark/app/gold.py`, `spark/app/aggregate.py`, `spark/app/gold_healthcheck.py` (column names, types and thresholds were checked against the code, not only against the specs) |
+| Scope | **No new physical entity, table, column, path, topic or subject.** This section is **binding** for: the read set and its types (V1), the metric layer M1–M11 (one definition each, incl. null/zero/unknown handling, rounding and display, V2–V4), the freshness signals and thresholds (V5), the in-memory shapes, probe output and log wording (V6), the reconciliation queries of T7-AC7 (V7), and the no-contract-change statement (V8). Mechanisms (read path, caching, refresh, probe entry point) → ADR 0007 |
+| Marker | **→ ADR** = data-architect decides in ADR 0007. *(verify)* = fact to confirm during Build (unit test or probe) and correct here if it differs |
+
+### V1. Read set (gold only) – tables, grain, keys, types
+
+The dashboard is a **consumer** of the Task 5 gold star schema (lab-style: `fact_orders` + `dim_product`,
+`dim_customer`, `dim_date`) and of the streaming aggregate. It reads only the columns below (**column projection is
+part of the contract**: `dim_customer.customer_name` and `city` are never loaded, not even into memory).
+
+Lake placement: everything read is in `gold/` (business-facing, masked); `bronze/` and `silver/` are not read and
+not readable by the dashboard key (F3, Q6). Path for delta-rs = `s3://lake/gold/<table>` (same object as
+`s3a://lake/gold/<table>` in Spark).
+
+| Table | Grain | Key (unique) | History rule (Task 5) | Writer, cadence | Columns read |
+|---|---|---|---|---|---|
+| `gold/fact_orders` | one row per order ever created in the current key generation (purged included) | `order_id` | accumulating snapshot, **full overwrite** per gold run | gold batch, every `GOLD_INTERVAL_SEC` (300 s) | `order_id`, `customer_key`, `product_key`, `order_date_key`, `order_ts`, `status_ts`, `status`, `is_cancelled`, `is_purged`, `total_amount`, `revenue_amount` |
+| `gold/dim_product` | one row per product in silver + unknown member `-1` | `product_key` | SCD1, full overwrite | gold batch | `product_key`, `category` |
+| `gold/dim_customer` | one row per customer in silver + unknown member `-1` | `customer_key` | SCD1, full overwrite | gold batch | `customer_key`, `country` |
+| `gold/dim_date` | one UTC calendar day, ≥ 2024-01-01…2027-12-31 (extended by the fact's own min/max order date, L6) | `date_key` | static, full overwrite | gold batch | `date_key`, `calendar_date` |
+| `gold/agg_daily_sales` | one row per `order_date_key` with ≥ 1 order | `order_date_key` | recomputed, full overwrite (written **last** in a run) | gold batch | `order_date_key`, `orders_cnt`, `cancelled_cnt`, `revenue_amount` – **probe/reconciliation only** (M5 cross-check), not on the page (Q3 a) |
+| `gold/agg_order_flow_1m` | one **closed** 1-min window of commit time with ≥ 1 non-snapshot orders event | `window_start` | append-only, exactly-once | **streaming** job, per closed window | `window_start`, `window_end`, `new_orders_cnt`, `new_orders_amount`, `to_paid_cnt`, `to_shipped_cnt`, `to_delivered_cnt`, `to_cancelled_cnt`, `purged_cnt`, `events_cnt`, `ingest_ts` (not `ingest_batch_id`) |
+| Delta log of each table above | one commit per version | `version` | append-only log | – | latest `version`; per commit `timestamp` (ms, writer clock) and `operation` |
+
+Foreign keys (logical, not enforced; Task 5 AC11 proves 0 orphans on a quiet stack):
+`fact_orders.customer_key → dim_customer.customer_key`, `fact_orders.product_key → dim_product.product_key`,
+`fact_orders.order_date_key → dim_date.date_key`, `agg_daily_sales.order_date_key → dim_date.date_key`.
+
+**Column types** (PG source → Spark/Delta as written by gold → Arrow as read by `deltalake` → Python value the
+metric functions use). Nullability: every column read is **NOT NULL by contract** (Task 5 L6/L7, S9); the only nullable
+gold columns (`dim_customer.signup_date`, `dim_product.list_price`, `weight_kg`) are not read. Nulls can still appear
+**after** a left join (V2) and are handled there.
+
+| Column(s) | PG source | Spark / Delta | Arrow (delta-rs) *(verify)* | Python in the metric layer |
+|---|---|---|---|---|
+| `order_id`, `customer_key`, `product_key`, `order_date_key`, `date_key` | `INTEGER` (identity / FK; `order_date_key` derived) | `IntegerType` / `integer` | `int32` | `int` |
+| `orders_cnt`, `cancelled_cnt`, `new_orders_cnt`, `to_*_cnt`, `purged_cnt`, `events_cnt` | – (counts) | `LongType` / `long` | `int64` | `int` |
+| `total_amount`, `revenue_amount` (fact) | `NUMERIC(10,2)` | `DecimalType(10,2)` | `decimal128(10,2)` | `decimal.Decimal` (**never `float`**) |
+| `agg_daily_sales.revenue_amount`, `new_orders_amount` | – (sums) | `DecimalType(20,2)` | `decimal128(20,2)` | `decimal.Decimal` |
+| `order_ts`, `status_ts` | `TIMESTAMPTZ` (`order_ts`, `updated_ts`) | `TimestampType` / `timestamp` (UTC instant, µs) | `timestamp[us, tz=UTC]` | tz-aware `datetime` (UTC), µs kept |
+| `window_start`, `window_end`, `ingest_ts` | – (commit / processing time) | `TimestampType` | `timestamp[us, tz=UTC]` | tz-aware `datetime` (UTC) |
+| `calendar_date` | – | `DateType` / `date` | `date32` | `datetime.date` |
+| `status`, `category`, `country` | `TEXT` | `StringType` / `string` | `string` / `large_string` | `str` |
+| `is_cancelled`, `is_purged` | – (derived) | `BooleanType` / `boolean` | `bool` | `bool` |
+
+Value domains used by the metric layer: `status ∈ {NEW, PAID, SHIPPED, DELIVERED, CANCELLED}` (Task 1);
+`is_cancelled = (status = 'CANCELLED')`; `revenue_amount = total_amount` if not cancelled else `0.00`; purged ⇒
+cancelled; `category` = 7 Title-case values + `Unknown` (member `-1`); `country` = ISO-2 upper case + `Unknown`. No seed
+value is literally `Unknown` (checked in `data/`), so the label cannot collide with a real member.
+
+**Schema drift rule (AVRO `BACKWARD` / Delta, Task 5 L13).** The reader selects the columns above **by name**. A
+nullable column appended to a gold table (the only safe in-place change) is ignored. A missing or retyped column is a
+contract break: the affected panel shows "gold contract mismatch: `<table>.<column>`" (one WARNING per refresh, class
+and column name only), the other panels still render, the service stays up. The dashboard never repairs or casts
+around a break (a silent `float` cast would break T7-AC7's exactness).
+
+### V2. Snapshot rule and joins
+
+1. **One Delta version per table per refresh** (F8). `F` = `fact_orders` at the version read in this refresh; every
+   tile, M5, M6, M7, M10 and M11 is computed from the **same** `F` (Q3 a), so Σ(M5) = Σ(M6) = Σ(M7) = M1 and
+   Σ(M10) = M2 always hold, even during a gold run.
+2. **Joins are left joins from `F`, many-to-one** (a dim key is unique by contract):
+   - `F.product_key = dim_product.product_key` → `category`
+   - `F.customer_key = dim_customer.customer_key` → `country`
+   - `F.order_date_key = dim_date.date_key` → `calendar_date` (only for the time axis, see M5)
+3. **Unknown handling (one rule for both dims):** label = `coalesce(dim.<attr>, 'Unknown')`. This covers (a) fact
+   rows with key `-1` (the dim's unknown member already says `Unknown`, Task 5 L8) and (b) a fact key absent from the
+   dim version read (cross-table read race: gold writes dims → fact → agg as separate commits, R3). Both land in the
+   **same** `Unknown` group; a fact row is **never dropped**. Expected: 0 such rows on a quiet stack (T5-AC11); the
+   probe reports both counts separately (`unknown_product_rows`, `unknown_customer_rows`) for diagnosis.
+4. **Join cardinality guard:** if a dim version read had a duplicate key (contract break), a plain join would multiply
+   revenue. The metric layer must assert `rows(F ⋈ dim) = rows(F)` and treat a violation like a contract mismatch
+   (V1 drift rule) instead of showing inflated numbers.
+5. No join to `agg_daily_sales` or `agg_order_flow_1m`; they are independent sources with their own versions.
+
+### V3. Metric layer M1–M11 (binding; one definition each)
+
+Common rules: all times UTC; amounts are summed as exact decimals and rounded **only for display**, HALF_UP (Spark
+`round` semantics; note Python's default `Decimal` rounding is HALF_EVEN, so the rounding mode must be set
+explicitly); display = 2 dp with thousands separator, no currency symbol (Q9). `n_all = count(*) over F`,
+`n_ok = count(*) FILTER (WHERE NOT is_cancelled)`, `n_canc = count(*) FILTER (WHERE is_cancelled)`.
+"Empty" = table exists with 0 rows; "missing" = no Delta table at the path (F6 waiting message).
+
+| # | Metric / panel title | Source | Filter | Formula / aggregation | Grain of the result | Null / zero / empty | Exact value (probe) → display |
+|---|---|---|---|---|---|---|---|
+| M1 | **Revenue** (tile) | `F` | none (cancelled rows have `revenue_amount = 0.00`) | `sum(revenue_amount)` | 1 value | empty `F` → `0.00` | `Decimal` scale 2 (exact sum) → `12,345.67`. Subtitle: "non-cancelled orders, incl. unpaid NEW" |
+| M2 | **Orders** (tile) | `F` | none (purged + cancelled included) | `n_all` | 1 value | empty → `0` | `int` → `1,234` |
+| M3 | **Avg order value** (tile) | `F` | – | `M1 / n_ok` | 1 value | `n_ok = 0` → `null` → `–` | `Decimal` rounded HALF_UP to 2 dp (probe prints the rounded value) → `98.76` |
+| M4 | **Cancellation rate** (tile) | `F` | – | `n_canc / n_all` (exact decimal division) | 1 value | `n_all = 0` → `null` → `–` | `Decimal` rounded HALF_UP to **4 dp as a fraction** (= `agg_daily_sales.cancellation_rate` convention) → shown ×100 with 2 dp: `0.1250` → `12.50 %`. Never the mean of daily rates |
+| M5 | **Revenue over time** (chart) | `F` grouped by `order_date_key`; axis from `dim_date` | – | per day: `sum(revenue_amount)`; axis = every `dim_date.date_key` with `min(F.order_date_key) ≤ date_key ≤ max(F.order_date_key)`, days without orders = `0.00` | one point per UTC calendar day (order date, not payment date) | empty `F` → no chart, "no orders yet"; `dim_date` missing → axis from the fact's own days plus generated calendar days (same result, L6 guarantees coverage) | per day `Decimal` scale 2; Σ over days = M1 |
+| M6 | **Revenue by product category** (bar) | `F ⟕ dim_product` (V2) | – | `sum(revenue_amount)` group by `coalesce(category,'Unknown')` | one bar per category that has ≥ 1 order in `F` (a category whose orders are all cancelled shows `0.00`; categories without orders are not shown) | `dim_product` missing → whole panel "waiting" (not all-Unknown, which would look like a data error) | order: revenue desc, then label asc, `Unknown` always last; Σ = M1 |
+| M7 | **Revenue by customer country** (bar) | `F ⟕ dim_customer` (V2) | – | `sum(revenue_amount)` group by `coalesce(country,'Unknown')` | one bar per country with ≥ 1 order | as M6 | as M6; Σ = M1 |
+| M8 | **Data freshness** (table) | Delta logs + `F` + `agg_order_flow_1m` | – | see V5 | one row per signal | see V5 | ages in whole seconds, timestamps ISO UTC |
+| M9 | **Live order flow per minute** (chart) | `agg_order_flow_1m` | `flow_from ≤ window_start ≤ flow_to` (below) | rows as stored, no re-aggregation; primary series `new_orders_cnt`; optional series `to_paid_cnt`, `to_shipped_cnt`, `to_delivered_cnt`, `to_cancelled_cnt` (and `purged_cnt` if shown, labelled "purged") | one point per minute (`window_start`) | gap minutes inside `[flow_from, flow_to]` filled with `0` (marked `filled=true` in the probe); no row in range → "no closed order-flow window in the last N min"; table missing → "No closed order-flow window yet" | counts `int`; `new_orders_amount` (if shown) labelled "gross order value", never "revenue" |
+| M10 | **Status distribution** (bar) | `F` | – | `count(*)` group by `status`; share = count / `n_all` | exactly 5 bars in lifecycle order `NEW, PAID, SHIPPED, DELIVERED, CANCELLED`, missing status = 0; an unexpected status value (contract break) is shown as an extra bar after `CANCELLED` so Σ = M2 still holds, plus a WARNING | empty `F` → "no orders yet" | count `int`; share `Decimal` HALF_UP 4 dp, shown as % with 2 dp. Never labelled "funnel" |
+| M11 | **Data date range** (caption above the tiles) | `F` | – | `from = min(order_ts)`, `to = max(order_ts)`, `data_time = max(status_ts)`, `order_days = count(DISTINCT order_date_key)` | 1 row | empty/missing `F` → "no orders yet" | probe: ISO-8601 UTC with µs (`2025-10-01T08:12:03.000000Z`); page: `YYYY-MM-DD HH:MM UTC` + "(since the last clean start)" |
+
+**M9 window bounds (binding).** `N = DASHBOARD_FLOW_MINUTES` (default 60). `flow_from = floor_minute(now) − N min`.
+`flow_to = max(window_start)` of the rows with `window_start ≥ flow_from` (the newest **closed** window). Gap filling
+runs only from `flow_from` to `flow_to`; minutes **after** `flow_to` are not final yet (watermark 2 min, S9) and are
+**not** drawn as 0 – the chart caption says "latest closed minute: `<flow_to>` UTC (≈ 3 min behind real time)".
+Consequence to document: when the source goes quiet, the last window(s) of the burst stay open until a newer orders
+event advances the watermark (S9 step 5), so they appear only when traffic resumes. This is the streaming contract,
+not a dashboard fault.
+
+**Why these choices (non-obvious ones):**
+- M3/M4 are `null` (shown `–`), not `0`, on an empty denominator: `0.00` would claim a real average / a perfect rate.
+- M4 rounding to a 4-dp fraction (not to a 2-dp percentage) keeps one rounding step and matches the gold
+  `decimal(5,4)` convention, so T7-AC7 compares like with like.
+- M5 is fact-driven with the calendar from `dim_date` (Q3 a); `agg_daily_sales` is deliberately not on the page
+  because it can lag `F` by one commit during a run (written last).
+- M6/M7 use the **current** (SCD1) category/country. The simulator never changes either (Task 1 M8), so no history
+  distortion exists today; if it ever did, revenue would move to the new attribute value retroactively.
+
+### V4. Source-to-target mapping (gold → derived shape → panel)
+
+No persisted target exists: every "target" is an in-memory shape (V6) rendered by a panel and printed by the probe.
+
+| Panel / output | Gold source columns | Join (key) | Filter | Transformation | Target (in-memory shape → field) |
+|---|---|---|---|---|---|
+| Revenue tile | `F.revenue_amount` | – | – | exact `sum` | `Kpis.revenue` |
+| Orders tile | `F.order_id` | – | – | `count(*)` | `Kpis.orders` |
+| Avg order value tile | `F.revenue_amount`, `F.is_cancelled` | – | `NOT is_cancelled` for the denominator | `sum / count`, HALF_UP 2 dp, null if 0 | `Kpis.avg_order_value` (+ `Kpis.non_cancelled_orders`) |
+| Cancellation rate tile | `F.is_cancelled` | – | – | `count_if / count`, HALF_UP 4 dp, null if 0 | `Kpis.cancellation_rate` (+ `Kpis.cancelled_orders`) |
+| Revenue over time | `F.order_date_key`, `F.revenue_amount`; `dim_date.date_key`, `calendar_date` | `F.order_date_key = dim_date.date_key` (axis: dim_date left join day sums) | `date_key` between min/max fact day | group by day, fill `0.00` | `RevenueByDay[]` (`calendar_date`, `revenue`, `orders`) |
+| Revenue by product category | `F.product_key`, `F.revenue_amount`; `dim_product.product_key`, `category` | `F.product_key = dim_product.product_key` (left) | – | `coalesce(category,'Unknown')`, group, sort | `RevenueByGroup[]` (`label`, `revenue`, `orders`) |
+| Revenue by customer country | `F.customer_key`, `F.revenue_amount`; `dim_customer.customer_key`, `country` | `F.customer_key = dim_customer.customer_key` (left) | – | `coalesce(country,'Unknown')`, group, sort | `RevenueByGroup[]` |
+| Live order flow per minute | `agg_order_flow_1m.*` (V1 list) | – | `window_start ∈ [flow_from, flow_to]` | none (rows as stored) + gap fill | `FlowMinute[]` |
+| Status distribution | `F.status` | – | – | `count` per status, fixed order, share | `StatusCount[]` (`status`, `orders`, `share`) |
+| Data date range | `F.order_ts`, `F.status_ts`, `F.order_date_key` | – | – | `min`, `max`, `max`, `count(DISTINCT)` | `DateRange` |
+| Data freshness | Delta log (`version`, `timestamp`, `operation`) of each table read; `agg_order_flow_1m.window_end`, `ingest_ts`; `F.status_ts` | – | data commits only (V5) | ages vs. the refresh clock | `FreshnessRow[]` |
+| Probe / reconciliation only | `agg_daily_sales.order_date_key`, `orders_cnt`, `cancelled_cnt`, `revenue_amount` | `order_date_key` = `RevenueByDay` day | – | per-day diff vs. M5 | `CrossCheck.daily_sales_diff_days` (expected `0` on a quiet stack) |
+
+### V5. Freshness signals (operational, computed per refresh, never stored)
+
+Clock: `now` = the dashboard's UTC wall clock at the start of the refresh. Commit timestamps are the writer's
+`commitInfo.timestamp` (Spark containers on the same host clock). A negative age (clock skew) is shown as `0`.
+
+**Data commit, not latest commit.** `make lake-optimize` runs `VACUUM` on every gold table, and Delta records
+`VACUUM START` / `VACUUM END` commits *(verify on Delta 3.2.1)*. A rule on the "newest commit" would make a dead gold
+job look fresh after maintenance (same reasoning as Task 6 D2.3). Therefore: **`last_write_ts(t)` = `timestamp` of the
+newest commit of table `t` whose `operation = 'WRITE'`**, found by reading the history newest-first with a small bound
+(≥ 10 commits; a gold `WRITE` is at most 3 commits back after one `lake-optimize`). No `WRITE` within the bound →
+`UNKNOWN`. The `_delta_log` is never listed in full (Task 6 D2 reading rule; delta-rs uses `_last_checkpoint`).
+
+| # | Signal (row in the panel) | Definition | Threshold / status | Wording on the page |
+|---|---|---|---|---|
+| S1 | **Gold batch** (`fact_orders`) | `age = now − last_write_ts(fact_orders)`; also shows the version read | `T_gold = 2 × GOLD_INTERVAL_SEC + 60 s` (660 s default; = `gold_healthcheck.py` limit and Task 6 D2.3). `age ≤ T_gold` → `OK`; `> T_gold` → `STALE`; table missing → `WAITING` | OK: "gold updated `<age>` ago (every ~5 min)"; STALE: "gold not updated for `<age>` – check `make status` / gold service"; WAITING: "Waiting for the first gold run" |
+| S2 | Other gold batch tables (`dim_product`, `dim_customer`, `dim_date`, `agg_daily_sales`) | version read + `last_write_ts` + age, one row each | same `T_gold` rule (each is overwritten every run) | as S1; shown in a details row/expander |
+| S3 | **Order flow – newest closed minute** | `age = now − max(window_end)` over the whole table (not only the chart range) | **neutral, never STALE** (Task 6 D2 principle, Q5): `age ≤ 300 s` → `LIVE`; else `QUIET`. 300 s = 1-min window + 2-min watermark + 2 triggers (≈ 140 s) + refresh (30 s) + margin | LIVE: "latest closed minute `<window_end>` UTC (≈ 3 min behind by design)"; QUIET: "no new order events since `<window_end>` UTC" |
+| S4 | **Order flow – last write** | `max(ingest_ts)` (data column, immune to VACUUM commits); version read | information only | "order-flow table last written `<age>` ago" |
+| S5 | **Data time** | `max(F.status_ts)` (= M11 `data_time`) | information only; neutral | "newest order change in gold: `<ts>` UTC" |
+| S6 | **Last refreshed** | the refresh's own completion time (UTC) and `duration_ms` | – | "page refreshed `<ts>` UTC" |
+
+How the reader tells cases apart (README text): S1 OK + S3 QUIET + S5 old = **quiet source** (simulator stopped or
+`SIM_MAX_EVENTS` reached), not a fault; S1 STALE = gold job problem; S3/S4 old while the simulator is active = see
+`make status` (the dashboard cannot see Kafka backlog, deliberately – it reads gold only). The dashboard uses
+`fact_orders` for S1 (the table its numbers come from); `make status` uses `agg_daily_sales` (written last). Both use
+the same threshold; they can differ by at most one run duration (< 240 s timeout), which is accepted.
+
+Configuration consequence (→ ADR): the dashboard needs `GOLD_INTERVAL_SEC` (same value as the `gold` service) to
+compute `T_gold`; it is configuration, not a secret and not a contract.
+
+### V6. Derived in-memory shapes, probe output, log wording
+
+**Shapes** (per refresh, per table version, cached and shared across sessions per F7; nothing persisted):
+
+| Shape | Fields (type) | Grain |
+|---|---|---|
+| `TableRead` | `table` (str), `status` (`ok`/`missing`/`empty`/`error`), `version` (int\|null), `last_write_ts` (datetime\|null), `rows` (int) | one per table read |
+| `Kpis` | `revenue` (Decimal 2dp), `orders` (int), `non_cancelled_orders` (int), `cancelled_orders` (int), `avg_order_value` (Decimal 2dp\|null), `cancellation_rate` (Decimal 4dp\|null) | 1 |
+| `DateRange` | `from_ts`, `to_ts`, `data_time` (datetime UTC µs\|null), `order_days` (int) | 1 |
+| `RevenueByDay` | `calendar_date` (date), `date_key` (int), `revenue` (Decimal 2dp), `orders` (int) | 1 per day in range |
+| `RevenueByGroup` | `label` (str), `revenue` (Decimal 2dp), `orders` (int) | 1 per category / country |
+| `StatusCount` | `status` (str), `orders` (int), `share` (Decimal 4dp\|null) | 5 (+ unexpected) |
+| `FlowMinute` | `window_start`, `window_end` (datetime), the 8 counters (int), `new_orders_amount` (Decimal 2dp), `filled` (bool) | 1 per minute in `[flow_from, flow_to]` |
+| `FreshnessRow` | `signal` (S1–S6), `table` (str\|null), `version` (int\|null), `ts` (datetime\|null), `age_sec` (int\|null), `status` (`OK`/`STALE`/`WAITING`/`LIVE`/`QUIET`/`UNKNOWN`/`INFO`) | 1 per signal |
+
+**Probe JSON (F9) – field names binding, aggregates only:** top level `status` (`ok` \| `waiting` \| `error`),
+`refreshed_ts`, `tables` {name → `TableRead`}, `kpis` (`Kpis`), `date_range`, `revenue_by_day`, `revenue_by_category`,
+`revenue_by_country`, `status_distribution`, `order_flow` {`flow_from`, `flow_to`, `minutes`: [...]},
+`freshness`, `unknown_product_rows`, `unknown_customer_rows`, `cross_check` {`daily_sales_diff_days`}. Decimals are
+printed as **JSON strings** (`"12345.67"`) so no float conversion can lose a cent; timestamps as ISO-8601 UTC with µs
+and `Z`; counts as integers. Never a row-level value (no `order_id`, no customer attribute), never a credential.
+
+**Log wording** (binding parts in `code`; one line per refresh cycle of the shared cache, not per browser session –
+mechanism → ADR):
+
+| When | Level | Line |
+|---|---|---|
+| Start-up | INFO | `dashboard start lake=s3://<bucket>/gold refresh_sec=<n> flow_minutes=<n> gold_interval_sec=<n>` (access key ID allowed, secret never) |
+| Refresh done | INFO | `dashboard refresh status=ok versions=fact_orders:<v>,dim_product:<v>,dim_customer:<v>,dim_date:<v>,agg_daily_sales:<v>,agg_order_flow_1m:<v> reloaded=<tables\|none> duration_ms=<n>` (a missing table prints `<t>:missing`) |
+| Table missing / empty | WARNING (≤ 1 per table per refresh) | `dashboard table missing table=gold/<t>` / `dashboard table empty table=gold/<t>` |
+| Contract mismatch | WARNING | `dashboard contract mismatch table=gold/<t> column=<c> reason=<missing\|type\|duplicate_key\|unexpected_status>` |
+| Lake unreachable / denied | ERROR | `dashboard refresh status=failed error=<exception class>` (class only; a message may contain a path or key) |
+
+### V7. Reconciliation queries for T7-AC7 (Spark SQL on gold)
+
+Run with the existing helpers (`SQL` = `make spark-sql Q=…`, `D() { echo "delta.\`s3a://lake/$1\`"; }`, Task 5) on
+the quiet stack after the gold one-shot. To compare exactly the snapshot the probe used, pin each table with
+`VERSION AS OF <tables.<t>.version from the probe>` (shown as `$(D gold/fact_orders) VERSION AS OF $VF` below; on a
+quiet stack the latest version is the same, but pinning makes a stray run harmless). Spark's session time zone is UTC
+(JVM `-Duser.timezone=UTC`, `TZ=UTC`), so printed timestamps are UTC.
+
+| Metric | Spark SQL | Compare with probe |
+|---|---|---|
+| M1–M4 | `SELECT sum(revenue_amount), count(*), count_if(NOT is_cancelled), count_if(is_cancelled), round(sum(revenue_amount) / count_if(NOT is_cancelled), 2), cast(round(cast(count_if(is_cancelled) AS decimal(20,0)) / count(*), 4) AS decimal(5,4)) FROM $(D gold/fact_orders) VERSION AS OF $VF` | `kpis.revenue` = col 1 exactly; `orders` = 2; `non_cancelled_orders` = 3; `cancelled_orders` = 4; `avg_order_value` = 5; `cancellation_rate` = 6 |
+| M5 | `SELECT order_date_key, sum(revenue_amount), count(*) FROM $(D gold/fact_orders) VERSION AS OF $VF GROUP BY 1 ORDER BY 1` and axis length `SELECT count(*) FROM $(D gold/dim_date) WHERE date_key BETWEEN (SELECT min(order_date_key) FROM $(D gold/fact_orders) VERSION AS OF $VF) AND (SELECT max(order_date_key) FROM $(D gold/fact_orders) VERSION AS OF $VF)` | non-zero days equal; `len(revenue_by_day)` = axis length; Σ = M1 |
+| M5 cross-check | `SELECT count(*) FROM (SELECT order_date_key, sum(revenue_amount) r FROM $(D gold/fact_orders) GROUP BY 1) f FULL OUTER JOIN $(D gold/agg_daily_sales) a USING (order_date_key) WHERE f.r IS NULL OR a.revenue_amount IS NULL OR f.r <> a.revenue_amount` | `0` = `cross_check.daily_sales_diff_days` |
+| M6 | `SELECT coalesce(p.category, 'Unknown') AS label, sum(f.revenue_amount), count(*) FROM $(D gold/fact_orders) VERSION AS OF $VF f LEFT JOIN $(D gold/dim_product) VERSION AS OF $VP p ON f.product_key = p.product_key GROUP BY 1 ORDER BY 2 DESC, 1` | same labels, sums and counts (ignoring the `Unknown`-last display rule); Σ = M1 |
+| M7 | same with `dim_customer` (`$VC`), `customer_key`, `country` | as M6 |
+| Unknown rows | `SELECT count_if(f.product_key = -1 OR p.product_key IS NULL), count_if(f.customer_key = -1 OR c.customer_key IS NULL) FROM … f LEFT JOIN … p ON … LEFT JOIN … c ON …` | `unknown_product_rows`, `unknown_customer_rows` (both `0` on a quiet stack) |
+| M10 | `SELECT status, count(*), cast(round(cast(count(*) AS decimal(20,0)) / sum(count(*)) OVER (), 4) AS decimal(5,4)) FROM $(D gold/fact_orders) VERSION AS OF $VF GROUP BY 1` | counts and shares equal per status; statuses absent in SQL = `0` in the probe; Σ = M2 |
+| M11 | `SELECT unix_micros(min(order_ts)), unix_micros(max(order_ts)), unix_micros(max(status_ts)), count(DISTINCT order_date_key) FROM $(D gold/fact_orders) VERSION AS OF $VF` | `date_range` equal to the µs (compare as epoch µs) |
+| M9 | `SELECT unix_millis(window_start), new_orders_cnt, new_orders_amount, to_paid_cnt, to_shipped_cnt, to_delivered_cnt, to_cancelled_cnt, purged_cnt, events_cnt FROM $(D gold/agg_order_flow_1m) VERSION AS OF $VW WHERE window_start BETWEEN timestamp_millis(<flow_from ms>) AND timestamp_millis(<flow_to ms>) ORDER BY 1` (bounds taken from the probe's `order_flow`) | every SQL row equals the probe minute with `filled=false`; every other probe minute has `filled=true` and all counters `0`; minute count = `(flow_to − flow_from)/60 s + 1` |
+| M8 / S1 | `SELECT version, timestamp FROM (DESCRIBE HISTORY $(D gold/fact_orders)) WHERE operation = 'WRITE' ORDER BY version DESC LIMIT 1`; `SELECT max(window_end), max(ingest_ts) FROM $(D gold/agg_order_flow_1m)` | `tables.fact_orders.last_write_ts` equal (ms); S3/S4 timestamps equal; probe versions = the latest versions |
+
+Exactness note for M3: Spark divides `decimal(20,2)` by a `bigint` at a reduced scale (≥ 6 dp) before `round(…, 2)`;
+the probe divides exact `Decimal`s. Both round HALF_UP to 2 dp, so they agree unless the true quotient lies within
+5·10⁻⁷ of a half-cent boundary – impossible to hit by accident at these magnitudes, but if T7-AC7 ever fails only on
+M3 by one cent, this is the cause (compare `M1` and `n_ok` instead).
+
+### V8. No-contract-change statement (Task 6 D1 applied to Task 7)
+
+**Read:** the 6 gold tables and columns of V1 and their Delta logs, read-only, with the dashboard key scoped to
+`gold/` (F3). **Not read:** bronze, silver, `_checkpoints/`, PostgreSQL, Kafka, Schema Registry, Connect.
+**Written:** nothing – no Delta table, file, commit, checkpoint, `OPTIMIZE`/`VACUUM`, table property, topic, subject or
+PG object is created or changed by the dashboard; the read-only policy makes any write attempt fail (T7-AC4).
+
+Contracts C1–C8 of Task 6 D1 stay identical. Evidence for the reviewer:
+
+| Evidence | Command | Expected |
+|---|---|---|
+| Static (E0) | `git diff --stat main -- simulator consumer spark/app spark/conf spark/jars.lock connect/shop-postgres-cdc.json data` | empty |
+| Runtime (C1–C6) | `infra/fingerprint.sh` on the Task 6 stack (B0) and on the Task 7 stack (B1), `diff` | no difference |
+| Behaviour (C8) | `make test` | `SMOKE TEST: ALL PASS` incl. Task 5 AC11/AC12 |
+| Read-only | T7-AC4 write/delete denied; `DESCRIBE HISTORY` of every gold table shows only `WRITE` commits by the gold/stream jobs (+ `VACUUM` by `make lake-optimize`) | no commit originates from the dashboard |
+
+The only allowed changes outside `dashboard/` are those of F13 (compose, `minio-init`, policy file, `make env`,
+`.env.example`, Makefile, smoke test, CI, README, docs). The new MinIO user/policy is access control, not a data
+contract. `make env`'s append behaviour (Q7 b) changes Task 6 F1 tooling, not a data contract (recorded in ADR 0007).
+
+### V9. Modelling risks and open points
+
+| # | Severity | Where | Finding | Proposal | Owner |
+|---|---|---|---|---|---|
+| DR1 | medium | M8 (a), V5 | "Newest Delta commit of `fact_orders`" would count `VACUUM` commits from `make lake-optimize` as freshness (a dead gold job looks fresh after maintenance) | V5 defines S1 on the newest `operation = 'WRITE'` commit (Task 6 D2.3 rule). Approved wording of M8 kept; this is its precise reading. Architect: confirm delta-rs `history()` exposes `operation` and that Delta 3.2.1 writes VACUUM commits *(verify)* | data-architect |
+| DR2 | low | T7-AC7 | "last 60 `agg_order_flow_1m` windows" ≠ M9's "`window_start ≥ now − 60 min`" whenever minutes are missing; both also depend on the clock of the run | compare the window set between the probe's printed `flow_from`/`flow_to` (V7 M9 row) | analyst |
+| DR3 | low | M9 | "missing minutes filled with 0" must stop at the newest closed window: minutes after it are not final, and with a quiet source the last window stays open until the next event (S9 watermark) | V3 "M9 window bounds"; README states it | analyst (README wording) / data-engineer |
+| DR4 | low | M3, M4, M10 | Python `Decimal` and `round()` default to HALF_EVEN; Spark rounds HALF_UP – a silent mismatch at exactly half a cent / half a basis point | metric functions set HALF_UP explicitly; F10 unit test with a `.005` case | data-engineer |
+| DR5 | low | V1, F10 | Amounts must not pass through `float64` (pandas default for some Arrow decimal conversions *(verify)*); otherwise T7-AC7 "to the cent" can fail on large sums | sum in Arrow/DataFusion decimal or Python `Decimal`; unit test with a sum that is inexact in binary float | data-architect (read path) |
+| DR6 | info | V5 | `T_gold` needs `GOLD_INTERVAL_SEC` in the dashboard env | pass it through compose (same `.env` value as `gold`) | data-architect |
+| DR7 | info | V2 | Cross-table read race (R3) can show `Unknown` or a one-commit difference between `F` and `agg_daily_sales` for ≤ one refresh | accepted; tiles/charts are from one `F` (always add up); cross-check only in the probe on a quiet stack | – |
+| DR8 | info | M6, M7 | SCD1 dims: breakdowns use the **current** category/country; correct today because they never change (Task 1 M8) | none; README one-liner | – |
+| DR9 | info | M11, M5 | After `RESET_DATA` gold may hold two key generations (Task 5 Known limitation); "since the last clean start" is then not literally true | dashboard shows gold as is (block 3); README already points to the clean-start procedure | – |
 
 ---
 
@@ -322,6 +578,6 @@ The Head of Data accepted every recommendation (relayed by the orchestrator, 202
 - [x] 4. Model suggestion
 - [x] 5. Acceptance and operations (N1–N7, T7-AC1…AC20 incl. smoke-test section T7-AC16, risks)
 - [x] Head of Data answers Q1–Q9 (2026-12-06, all as recommended + the Q4 and Q9 additions) → **READY for design**
-- [ ] `## Data model` (data-modeler)
+- [x] `## Data model` (data-modeler, 2026-12-06: V1–V9; open points DR1–DR9 for the architect/analyst)
 - [ ] ADR 0007 (data-architect): base image + Streamlit/`deltalake`/pyarrow/pandas versions verified and pinned, read path (R1), MinIO read-only policy (R5), refresh + caching mechanism, probe/AppTest test mechanism, `mem_limit`, image tag, `.env` upgrade mechanism (Q7)
 - [ ] Design approved by the Head of Data
