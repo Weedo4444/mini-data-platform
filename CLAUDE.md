@@ -8,7 +8,7 @@ Python simulator → PostgreSQL → Debezium (Kafka Connect) → Kafka (+ Schema
                  → Spark Structured Streaming → MinIO (Delta Lake: bronze / silver / gold)
 ```
 
-The full course guide is in `docs/TASKS.md`. The project is graded on 6 tasks (see "Tasks" below) AND on the fact that it was built by a
+The full course guide is in `docs/TASKS.md`. The project is graded on 7 tasks (see "Tasks" below) AND on the fact that it was built by a
 team of AI agents that follows the roles and handovers from the course lectures
 (`reference/lecture-01-*.md`, `reference/lecture-02-*.md`).
 
@@ -52,6 +52,12 @@ Use `/task N` to run the whole flow for task N; `/review` for a standalone revie
 6. **Automation & reliability**: `docker compose up -d` from a clean machine brings up everything,
    including bucket creation and connector registration; healthchecks, named volumes,
    one network, checkpoints, restart policies; README "Deploy from scratch".
+7. **Dashboard**: Streamlit service `dashboard` (127.0.0.1:8501) reading gold Delta tables from MinIO
+   via the `deltalake` library with a dedicated read-only MinIO access key. Shows: KPI tiles (revenue,
+   orders, avg order value, cancellation rate), revenue over time, revenue by product category and
+   customer country (fact_orders joined with dims), live order flow per minute, status funnel,
+   data freshness. Auto-refresh. Part of docker compose, healthcheck, pinned versions, README section,
+   smoke test section. No changes to Tasks 1–6 data contracts.
 
 ## Target lake layout (Delta in MinIO, bucket `lake`)
 - `bronze/<table>` – raw CDC events (op, before, after, ts_ms, source), append only

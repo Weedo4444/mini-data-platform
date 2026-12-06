@@ -727,3 +727,7 @@ Format:
 ### 2026-11-28 – orchestrator – Task 6 PR #6 opened, AC16 recorded (trivial doc fix)
 - What: pushed the branch and opened PR #6 after the Head of Data's approval. CI run 46189013988 passed (check, unit-python, unit-spark). The release report now has AC16 PASS.
 - What went wrong: nothing. The merge is left to the Head of Data.
+
+### 2026-12-06 – orchestrator – Task 7 (Dashboard) added to the task list (trivial doc fix)
+- What: added Task 7 (Streamlit `dashboard` on 127.0.0.1:8501 reading gold Delta tables via `deltalake` with a read-only MinIO key) to docs/TASKS.md and the "Tasks" section of CLAUDE.md, as requested by the Head of Data. Committed on main; the task itself runs next via `/task 7`.
+- What went wrong: nothing.
