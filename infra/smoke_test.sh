@@ -1594,10 +1594,13 @@ for line in open(path):
         run = max(run, mib(usage.split("/")[0]))
 print("%.1f %.0f %.0f" % (pct, srv, run))' "$TMP/stats.txt" "${spark_name%-spark-*}" 2>/dev/null)"
 effpct dashboard "${t7_srv_pct:-0}"; t7_srv_eff=$EFF; t7_srv_note=$B3_NOTE
+# The probe/AppTest one-shots usually finish within one 2-s sampler interval: then they were never sampled, and the
+# line says so instead of printing a peak of 0 (their memory is measured in the release, ADR 0007 P8).
+if [ "${t7_run_mib:-0}" -gt 0 ] 2>/dev/null; then t7_run_txt="${t7_run_mib}MiB (< 90%)"; else t7_run_txt="not sampled (shorter than the 2 s sampler)"; fi
 if [ -n "$t7_dur" ] && [ "$t7_dur" -le 10000 ] 2>/dev/null && [ "${dash_limit:-0}" -gt 0 ] && [ "${t7_srv_mib:-0}" -gt 0 ] \
    && python3 -c 'import sys; a = [float(x) for x in sys.argv[1:]]; sys.exit(0 if a[0] < 90 and a[1] < 0.9 * a[2] else 1)' \
         "$t7_srv_eff" "${t7_run_mib:-0}" "$(( dash_limit / 1048576 ))"; then
-    pass T7-AC11 "probe refresh ${t7_dur} ms (<= 10000) | server peak ${t7_srv_mib}MiB = ${t7_srv_pct}%${t7_srv_note} of $(( dash_limit / 1048576 ))MiB | one-shot (probe/AppTest) peak ${t7_run_mib}MiB (< 90%)"
+    pass T7-AC11 "probe refresh ${t7_dur} ms (<= 10000) | server peak ${t7_srv_mib}MiB = ${t7_srv_pct}%${t7_srv_note} of $(( dash_limit / 1048576 ))MiB | one-shot (probe/AppTest) peak $t7_run_txt"
 else
     fail T7-AC11 "probe duration_ms=[$t7_dur] server peak ${t7_srv_mib:-?}MiB=${t7_srv_pct:-?}%${t7_srv_note} one-shot peak ${t7_run_mib:-?}MiB limit=${dash_limit:-<none>}"
 fi
