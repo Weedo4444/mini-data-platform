@@ -1,0 +1,4 @@
+# Keep the image small and reproducible. tests/ is NOT ignored: `make dashboard-test` runs them inside the image.
+__pycache__/
+*.pyc
+.pytest_cache/

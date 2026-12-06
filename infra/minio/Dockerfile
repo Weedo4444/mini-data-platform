@@ -72,6 +72,8 @@ RUN addgroup -S -g 1000 minio \
 COPY --from=build /out/minio /out/mc /usr/bin/
 COPY --chmod=0755 minio-init.sh mc-local /usr/local/bin/
 COPY --chmod=0644 lake-rw-policy.json /usr/local/share/minio/lake-rw-policy.json
+# Task 7 (ADR 0007 section 6): gold-only read policy of the dashboard user, rendered by minio-init.sh like lake-rw.
+COPY --chmod=0644 lake-gold-ro-policy.json /usr/local/share/minio/lake-gold-ro-policy.json
 
 # mc keeps its alias config (holds the root secret) here; compose mounts /tmp as tmpfs for minio-init so it never
 # reaches a container layer. Writable for uid 1000.

@@ -7,12 +7,15 @@
 #         Delta bronze/silver + gold/agg_order_flow_1m to s3a://lake; gold (periodic batch job, star schema).
 # Task 6: cdc-watchdog (restarts a FAILED connector/task, gated on Postgres reachability); json-file rotation and
 #         a mem_limit on every service; project images tagged :1.0.0; tmpfs over every image-declared VOLUME.
+# Task 7: dashboard (Streamlit page on 127.0.0.1:8501, reads gold only with its own read-only MinIO key, which
+#         minio-init creates: user DASHBOARD_S3_ACCESS_KEY + policy lake-gold-ro). Image tag :1.1.0 (new feature).
 # Decisions: docs/adr/0001-task-1-source-db-and-simulator.md (section 2 = postgres, 3.7 = simulator),
 #            docs/adr/0002-task-2-cdc-debezium-kafka-avro.md (sections 1-8 = the Task 2 services),
 #            docs/adr/0003-task-3-kafka-schema-registry-consumer.md (section 5 = consumer, section 7 = SR headroom),
 #            docs/adr/0004-task-4-spark-structured-streaming.md (sections 6-9 = spark),
 #            docs/adr/0005-task-5-minio-delta-lake.md (sections 1-2 = minio/minio-init, 3 + 6-9 = spark/gold),
-#            docs/adr/0006-task-6-automation-reliability.md (section 2 = cdc-watchdog, 4 = conventions, 6 = order).
+#            docs/adr/0006-task-6-automation-reliability.md (section 2 = cdc-watchdog, 4 = conventions, 6 = order),
+#            docs/adr/0007-task-7-dashboard.md (section 6 = minio-init dashboard user, 8 = dashboard).
 # Project image tags: one platform release tag for all locally built images (ADR 0006 O6), bumped semver-style:
 # patch = fix without a contract change, minor = new feature, major = needs `make spark-reset` / `make clean-start`.
 # No CPU limits on purpose (ADR 0006 O8): CPU is compressible, a limit would only throttle catch-up and JVM starts.
@@ -413,8 +416,8 @@ services:
 
   minio-init:
     <<: *service-defaults
-    # One-shot (ADR 0005 section 2, connect-init pattern): bucket ${S3_BUCKET:-lake}, policy lake-rw, Spark user; exits
-    # 0, idempotent (a second `up` on an existing volume exits 0 again). Also the MC helper of the Makefile:
+    # One-shot (ADR 0005 section 2, connect-init pattern): bucket ${S3_BUCKET:-lake}, policy lake-rw, Spark user; since
+    # Task 7 also policy lake-gold-ro + the dashboard user (ADR 0007 section 6); exits 0, idempotent (a second `up` on an existing volume exits 0 again). Also the MC helper of the Makefile:
     # `docker compose run --rm --no-deps -T --entrypoint mc-local minio-init <mc args>`.
     build:
       context: ./infra/minio
@@ -430,6 +433,9 @@ services:
       S3_BUCKET: ${S3_BUCKET:-lake}
       SPARK_S3_ACCESS_KEY: ${SPARK_S3_ACCESS_KEY:?set SPARK_S3_ACCESS_KEY in .env - run make env}
       SPARK_S3_SECRET_KEY: ${SPARK_S3_SECRET_KEY:?set SPARK_S3_SECRET_KEY in .env - run make env}
+      # Task 7: the dashboard's gold-only read key (also used by the smoke test's RO helper in a `run` of this service).
+      DASHBOARD_S3_ACCESS_KEY: ${DASHBOARD_S3_ACCESS_KEY:?set DASHBOARD_S3_ACCESS_KEY in .env - run make env}
+      DASHBOARD_S3_SECRET_KEY: ${DASHBOARD_S3_SECRET_KEY:?set DASHBOARD_S3_SECRET_KEY in .env - run make env}
     # mc stores the alias (with the root secret) under /tmp: a tmpfs keeps it out of the container's writable layer,
     # which outlives the exited one-shot. uid 1000 = the image's minio user.
     tmpfs:
@@ -548,6 +554,56 @@ services:
     # The scheduler forwards SIGTERM to a running child, waits up to 20 s, then SIGKILLs it; 30 s is that grace plus
     # margin and stays within the <= 35 s stop rule (systemd 45 s stop timeout, ADR 0006 release addendum R3).
     stop_grace_period: 30s
+
+  dashboard:
+    <<: *service-defaults
+    # Task 7 (ADR 0007): Streamlit page on the gold layer. A pure consumer: reads gold/ with delta-rs (QueryBuilder) and
+    # the dedicated read-only key, keeps no state (no volume), refreshes while a page is open. One-shot checks run in a
+    # throwaway container of this image (`make dashboard-test`, `make dashboard-probe`), never `exec` in the server:
+    # a second Python with pyarrow/DataFusion inside this 512m cgroup could get the server OOM-killed (ADR 0007 O8).
+    build:
+      context: ./dashboard
+    image: mini-data-platform-dashboard:1.1.0
+    depends_on:
+      minio:
+        condition: service_healthy
+      # The read-only key exists before the first read. Deliberately NOT on gold/spark: a missing gold table is the
+      # page's "waiting for the first gold run" state, not a start-up error (spec F6).
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-lake}
+      AWS_ENDPOINT_URL: http://minio:9000
+      AWS_REGION: us-east-1
+      AWS_ALLOW_HTTP: "true"
+      # Only the gold-only key: no MINIO_ROOT_*, no SPARK_S3_* in this container (T7-AC5).
+      AWS_ACCESS_KEY_ID: ${DASHBOARD_S3_ACCESS_KEY:?set DASHBOARD_S3_ACCESS_KEY in .env - run make env}
+      AWS_SECRET_ACCESS_KEY: ${DASHBOARD_S3_SECRET_KEY:?set DASHBOARD_S3_SECRET_KEY in .env - run make env}
+      # Empty string = code default (the config parser treats "" as unset). GOLD_INTERVAL_SEC is the SAME variable as
+      # the gold service's, so the freshness threshold 2 x interval + 60 s matches the gold healthcheck (DR6).
+      GOLD_INTERVAL_SEC: ${GOLD_INTERVAL_SEC:-}
+      DASHBOARD_REFRESH_SEC: ${DASHBOARD_REFRESH_SEC:-}
+      DASHBOARD_FLOW_MINUTES: ${DASHBOARD_FLOW_MINUTES:-}
+      DASHBOARD_LOG_LEVEL: ${DASHBOARD_LOG_LEVEL:-}
+    ports:
+      # Loopback only: no login on the page (accepted risk, same model as the MinIO console).
+      - "127.0.0.1:${DASHBOARD_HOST_PORT:-8501}:8501"
+    # Code is baked in; the only writable place is /tmp (HOME=/tmp in the image), owned by the image's uid 10001.
+    read_only: true
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=0700,size=16m
+    # N4 upper bound; measured ~104 MiB server, ~192 MiB AppTest one-shot (ADR 0007 P7/P8). The release re-measures.
+    mem_limit: 512m
+    healthcheck:
+      # Streamlit's own endpoint answers `ok` once the server serves; stdlib only (no curl in the image).
+      test: ["CMD", "python", "-c", "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4).read() == b'ok' else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+    # SIGTERM -> Streamlit stops in < 1 s with exit 0 (ADR 0007 P7); 10 s = 10x margin, within the <= 35 s rule.
+    stop_grace_period: 10s
 
 networks:
   # No fixed `name:`: compose prefixes it with the project name, so a second stack

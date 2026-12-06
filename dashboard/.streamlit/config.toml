@@ -1,0 +1,32 @@
+# Streamlit server settings of the dashboard (ADR 0007 section 5). Copied to /app/.streamlit/config.toml: Streamlit
+# reads ./.streamlit/config.toml from the working directory (WORKDIR /app).
+
+[server]
+headless = true
+# Inside the container; the HOST binding is 127.0.0.1 only (compose `ports`).
+address = "0.0.0.0"
+port = 8501
+# Code is baked into the image: no inotify watchers, no reload on save.
+fileWatcherType = "none"
+runOnSave = false
+enableXsrfProtection = true
+enableCORS = true
+
+[browser]
+# No telemetry (spec block 3).
+gatherUsageStats = false
+# Load-bearing: without it a headless start-up calls https://checkip.amazonaws.com to print an "External URL"
+# (ADR 0007 probe P7). The smoke test checks that "External URL" never appears in the log.
+serverAddress = "localhost"
+
+[client]
+toolbarMode = "viewer"
+# The app shows its own banners (exception class name only); never a traceback on the page.
+showErrorDetails = "none"
+
+[global]
+developmentMode = false
+
+[logger]
+# Streamlit's own logger; the app's `dashboard` logger has its own level (DASHBOARD_LOG_LEVEL).
+level = "warning"
