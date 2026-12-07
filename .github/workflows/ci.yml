@@ -42,12 +42,14 @@ jobs:
           persist-credentials: false
       - name: Throwaway .env (random values, never printed)
         run: make env
-      - name: Build the simulator and consumer images
-        run: docker compose build simulator consumer
+      - name: Build the simulator, consumer and dashboard images
+        run: docker compose build simulator consumer dashboard
       - name: Simulator tests incl. the advance_status DB tests (disposable PostgreSQL, project mdp-simtest)
         run: make simulator-test
       - name: Consumer tests
         run: make consumer-test
+      - name: Dashboard tests (offline, local Delta fixtures; Task 7, ADR 0007 section 10)
+        run: make dashboard-test
 
   unit-spark:
     runs-on: ubuntu-24.04

@@ -22,6 +22,13 @@
 #      service is stopped around a one-shot run and started again); after it T5-AC4 checks the lake layout (all 12
 #      tables incl. gold) and T5-AC11/T5-AC12 check gold. At the end
 #      T5-AC21 (memory, incl. a gold run) and T5-AC22 (no secret / PII in the logs).
+#   7. Task 7 (spec task-7 T7-AC16, ADR 0007 section 9): inside the Task 5 quiet window, right after the gold one-shot,
+#      the dashboard probe (`compose run dashboard -m dashboard.probe`) prints the metrics JSON once and the V7
+#      reconciliation queries (pinned with VERSION AS OF the probe's table versions) ride in the SAME spark-sql
+#      container as the Task 5 queries. After Task 5: T7-AC1 (healthy, /_stcore/health = ok), T7-AC2 (loopback, pinned,
+#      no telemetry / external lookup), T7-AC4 (read-only gold key), T7-AC5 (only that key in the container), T7-AC6
+#      (minio-init created the user), T7-AC7 (probe = gold SQL), T7-AC8 (AppTest render), T7-AC11 (load time, memory),
+#      T7-AC12 (no secret / PII in dashboard + minio-init logs and the probe JSON).
 # Apart from the quiet window and the gold one-shot it never stops services or resets data (Task 2 AC12-AC18/AC23,
 # Task 3 AC9/AC12-AC15/AC18/AC22, Task 5 AC15-AC18 are manual).
 # Throwaway consumer groups (T3-AC11) are deleted again; the on-demand reads use assign() and leave no group.
@@ -863,7 +870,9 @@ ac1_minio_img=$(printf '%s\n' "$ac1_images" | grep -i minio | sort -u | tr '\n' 
 ac1_srv=$($COMPOSE run --rm --no-deps -T --entrypoint minio minio --version 2>/dev/null | head -n 1)
 ac1_cli=$($COMPOSE run --rm --no-deps -T --entrypoint mc minio --version 2>/dev/null | head -n 1)
 # The access key counts as a secret since Task 6 B1 (random keys), so it is masked before it can reach the PASS line.
-ac1_init=$($COMPOSE logs --no-log-prefix minio-init 2>/dev/null | tail -n 1 | sed -E 's/spark_user=[^ ]+/spark_user=<masked>/')
+# Task 7 (ADR 0007 N-D1): the final line also names the dashboard key ID since Task 7, masked the same way.
+ac1_init=$($COMPOSE logs --no-log-prefix minio-init 2>/dev/null | tail -n 1 \
+    | sed -E -e 's/spark_user=[^ ]+/spark_user=<masked>/' -e 's/dashboard_user=[^ ]+/dashboard_user=<masked>/')
 ac1_ls=$(MC ls local/ 2>/dev/null | awk '{print $NF}' | tr '\n' ' ')
 if [ "$ac1_ps" = "minio-init=exited//0 minio=running/healthy/0 " ] && [ "$ac1_bad" = 0 ] \
    && [ "$ac1_minio_img" = "mini-data-platform-minio:$MINIO_RELEASE " ] \
@@ -958,6 +967,60 @@ q="$q SELECT 'rate_type', typeof(cancellation_rate) FROM $(D gold/agg_daily_sale
 # constant label (no newest day, and a GROUP BY error on the fact query).
 q="$q SELECT 'day_agg', order_date_key, orders_cnt, cancelled_cnt, cancellation_rate, revenue_amount FROM $(D gold/agg_daily_sales) ORDER BY 2 DESC LIMIT 1;"
 q="$q SELECT 'day_fact', order_date_key, count(*), count_if(status = 'CANCELLED'), cast(round(cast(count_if(status = 'CANCELLED') AS decimal(20,0)) / count(*), 4) AS decimal(5,4)), sum(revenue_amount) FROM $(D gold/fact_orders) GROUP BY 2 ORDER BY 2 DESC LIMIT 1;"
+
+# ---- Task 7: the dashboard probe on the same quiet gold state (ADR 0007 section 9, spec V7) --------------------------
+# Gold and the simulator are both stopped, so the probe and the SQL below see the same table versions; the V7 queries
+# are still pinned with VERSION AS OF the probe's versions, so a stray commit cannot make them differ. They are
+# appended AFTER every Task 5 query: if one of them failed, spark-sql would stop there, and the Task 5 rows are already
+# printed. Own container (`compose run`, ADR 0007 O8), same env and read-only key as the service.
+info "Task 7: dashboard probe on the quiet gold state"
+t7_probe_t0=$(date +%s%3N)
+$COMPOSE run --rm --no-deps -T --entrypoint python dashboard -m dashboard.probe >"$TMP/t7-probe.out" 2>"$TMP/t7-probe.err"
+t7_probe_rc=$?
+t7_probe_ms=$(( $(date +%s%3N) - t7_probe_t0 ))
+# The JSON object = the last stdout line that starts with `{` (robust to a stray line before it).
+grep '^{' "$TMP/t7-probe.out" | tail -n 1 >"$TMP/t7-probe.json"
+# Versions VF VP VC VD VA VW (fact, dim_product, dim_customer, dim_date, agg_daily_sales, agg_order_flow_1m) and the
+# flow bounds in epoch ms; `x` = missing. Only integers ever reach the SQL text.
+read -r t7_vf t7_vp t7_vc t7_vd t7_va t7_vw t7_ff t7_ft <<<"$(python3 -c '
+import json, sys
+from datetime import datetime, timedelta, timezone
+try:
+    j = json.load(open(sys.argv[1]))
+except Exception:
+    print("x x x x x x x x"); sys.exit(0)
+def ver(t):
+    v = (j.get("tables") or {}).get(t, {}).get("version")
+    return str(v) if isinstance(v, int) and not isinstance(v, bool) else "x"
+def ms(ts):
+    if not ts: return "x"
+    d = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return str((d - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1))
+f = j.get("order_flow") or {}
+print(" ".join([ver(t) for t in ("fact_orders", "dim_product", "dim_customer", "dim_date", "agg_daily_sales",
+                                 "agg_order_flow_1m")] + [ms(f.get("flow_from")), ms(f.get("flow_to"))]))
+' "$TMP/t7-probe.json" 2>/dev/null)"
+t7_sql=0
+if [ "$t7_probe_rc" = 0 ] && ! printf '%s\n' "$t7_vf $t7_vp $t7_vc $t7_vd $t7_va $t7_vw" | grep -qw x; then
+    t7_sql=1
+    F7="$(D gold/fact_orders) VERSION AS OF $t7_vf"
+    P7="$(D gold/dim_product) VERSION AS OF $t7_vp"
+    C7="$(D gold/dim_customer) VERSION AS OF $t7_vc"
+    q="$q SELECT 't7k', sum(revenue_amount), count(*), count_if(NOT is_cancelled), count_if(is_cancelled), round(sum(revenue_amount) / count_if(NOT is_cancelled), 2), cast(round(cast(count_if(is_cancelled) AS decimal(20,0)) / count(*), 4) AS decimal(5,4)) FROM $F7;"
+    q="$q SELECT 't7day', order_date_key, sum(revenue_amount), count(*) FROM $F7 GROUP BY order_date_key;"
+    q="$q SELECT 't7axis', count(*) FROM $(D gold/dim_date) VERSION AS OF $t7_vd WHERE date_key BETWEEN (SELECT min(order_date_key) FROM $F7) AND (SELECT max(order_date_key) FROM $F7);"
+    q="$q SELECT 't7cross', count(*) FROM (SELECT order_date_key, sum(revenue_amount) r FROM $F7 GROUP BY order_date_key) f FULL OUTER JOIN $(D gold/agg_daily_sales) VERSION AS OF $t7_va a USING (order_date_key) WHERE f.r IS NULL OR a.revenue_amount IS NULL OR f.r <> a.revenue_amount;"
+    q="$q SELECT 't7cat', coalesce(p.category, 'Unknown'), sum(f.revenue_amount), count(*) FROM $F7 f LEFT JOIN $P7 p ON f.product_key = p.product_key GROUP BY coalesce(p.category, 'Unknown');"
+    q="$q SELECT 't7cty', coalesce(c.country, 'Unknown'), sum(f.revenue_amount), count(*) FROM $F7 f LEFT JOIN $C7 c ON f.customer_key = c.customer_key GROUP BY coalesce(c.country, 'Unknown');"
+    q="$q SELECT 't7unk', count_if(f.product_key = -1 OR p.product_key IS NULL), count_if(f.customer_key = -1 OR c.customer_key IS NULL) FROM $F7 f LEFT JOIN $P7 p ON f.product_key = p.product_key LEFT JOIN $C7 c ON f.customer_key = c.customer_key;"
+    q="$q SELECT 't7st', status, count(*), cast(round(cast(count(*) AS decimal(20,0)) / sum(count(*)) OVER (), 4) AS decimal(5,4)) FROM $F7 GROUP BY status;"
+    q="$q SELECT 't7dr', unix_micros(min(order_ts)), unix_micros(max(order_ts)), unix_micros(max(status_ts)), count(DISTINCT order_date_key) FROM $F7;"
+    if [ "$t7_ff" != x ] && [ "$t7_ft" != x ]; then
+        q="$q SELECT 't7flow', unix_millis(window_start), new_orders_cnt, new_orders_amount, to_paid_cnt, to_shipped_cnt, to_delivered_cnt, to_cancelled_cnt, purged_cnt, events_cnt FROM $(D gold/agg_order_flow_1m) VERSION AS OF $t7_vw WHERE window_start BETWEEN timestamp_millis($t7_ff) AND timestamp_millis($t7_ft);"
+    fi
+    # Unpinned: on the quiet stack the latest fact must equal the probe's version (nothing committed since).
+    q="$q SELECT 't7latest', count(*), sum(revenue_amount) FROM $(D gold/fact_orders);"
+fi
 SPARK_SQL "$q" >"$TMP/t5.tsv"
 
 GOLD_STOPPED=""
@@ -1265,6 +1328,318 @@ if [ "$ac22_ok" = 1 ]; then
 else
     fail T5-AC22 "$ac22_msg @example.com=$emails | surnames:${names:- <none read>}"
 fi
+
+# ==== 7. Task 7 checks (spec task-7 T7-AC16: T7-AC1, T7-AC2, T7-AC4..T7-AC8, T7-AC11, T7-AC12; ADR 0007 section 9) ====
+# The probe and the V7 SQL ran inside the Task 5 quiet window above. Everything here is read-only: one-shot containers
+# of the dashboard / MinIO image (`compose run`), never `exec` of Python in the server (ADR 0007 O8); `exec` only for
+# `env` / `printenv` (no Python, a few KiB).
+info "Task 7 checks (dashboard)"
+DASHBOARD_IMAGE=mini-data-platform-dashboard:1.1.0
+
+# T7-AC1 – service up and healthy, Streamlit's health endpoint answers `ok` on the published (loopback) port. The port
+# comes from `compose port`, so a second project with another DASHBOARD_HOST_PORT works too; python, not curl (host tools).
+t7_ps=$($COMPOSE ps --format '{{.State}}/{{.Health}}' dashboard 2>/dev/null)
+t7_port=$($COMPOSE port dashboard 8501 2>/dev/null | head -n 1)
+t7_health=$(python3 -c 'import sys, urllib.request as u; print(u.urlopen("http://" + sys.argv[1] + "/_stcore/health", timeout=5).read().decode())' \
+    "$t7_port" 2>/dev/null)
+if [ "$t7_ps" = "running/healthy" ] && [ "$t7_health" = ok ]; then
+    pass T7-AC1 "dashboard $t7_ps | GET http://$t7_port/_stcore/health = $t7_health"
+else
+    fail T7-AC1 "ps=[$t7_ps] port=[$t7_port] health=[$t7_health]"
+fi
+
+# T7-AC2 – loopback only, pinned image + hashed lock, no telemetry, no external-IP lookup at start-up.
+t7_img=$($COMPOSE config --images 2>/dev/null | grep -c "^$DASHBOARD_IMAGE\$")
+t7_req_root="$(dirname "$0")/../dashboard/requirements.txt"
+# Every requirement line (not a comment, not a `--hash` continuation) must be `name==version`.
+t7_req_n=$(grep -cE '^[A-Za-z0-9]' "$t7_req_root" 2>/dev/null)
+t7_req_pinned=$(grep -cE '^[A-Za-z0-9][A-Za-z0-9_.-]*==[^ ]+ \\$' "$t7_req_root" 2>/dev/null)
+t7_ext=$($COMPOSE logs --no-log-prefix dashboard 2>/dev/null | grep -c 'External URL')
+t7_stats=$($COMPOSE run --rm --no-deps -T --entrypoint python dashboard -c \
+    'from streamlit import config as c; c.get_config_options(); print(c.get_option("browser.gatherUsageStats"), c.get_option("browser.serverAddress"))' 2>/dev/null | tail -n 1)
+if printf '%s' "$t7_port" | grep -qE '^127\.0\.0\.1:[0-9]+$' && [ "$t7_img" = 1 ] && [ "${t7_req_n:-0}" -gt 0 ] \
+   && [ "$t7_req_n" = "$t7_req_pinned" ] && [ "$t7_ext" = 0 ] && [ "$t7_stats" = "False localhost" ]; then
+    pass T7-AC2 "port $t7_port (loopback) | image $DASHBOARD_IMAGE | $t7_req_pinned/$t7_req_n requirements pinned == with hashes | 'External URL' in log=0 | gatherUsageStats serverAddress = $t7_stats"
+else
+    fail T7-AC2 "port=[$t7_port] image_in_config=$t7_img pinned=$t7_req_pinned/$t7_req_n External_URL=$t7_ext usage_stats=[$t7_stats]"
+fi
+
+# T7-AC4 – the dashboard key is read-only and gold-only. ONE container of the MinIO image (it has the key in its env and
+# a /tmp tmpfs for the mc config) runs every check and prints `<name> <rc> <denied>` per check; `denied` = mc said
+# "Access Denied" or "Insufficient permissions" (mc words the same 403 differently for ls/rm vs. cat/pipe).
+# The commit files of version 0 exist for every table (Delta never rewrites a commit; log cleanup only after 30 days).
+# shellcheck disable=SC2016  # expansion must happen in the container
+t7_ro=$($COMPOSE run --rm --no-deps -T --entrypoint sh minio-init -c '
+b=ro/'"$BUCKET"'
+c() { n=$1; shift; out=$(sh -c "$*" 2>&1); rc=$?; d=$(printf "%s" "$out" | grep -ciE "access denied|insufficient permissions"); echo "$n $rc $d"; }
+mc alias set ro "$MINIO_URL" "$DASHBOARD_S3_ACCESS_KEY" "$DASHBOARD_S3_SECRET_KEY" >/dev/null 2>&1 || { echo "alias 1 0"; exit 0; }
+c ls_gold "mc ls $b/gold/ >/dev/null"
+c ls_gold_log "mc ls $b/gold/fact_orders/_delta_log/ >/dev/null"
+c cat_gold "mc cat $b/gold/fact_orders/_delta_log/00000000000000000000.json >/dev/null"
+c write_gold "echo x | mc pipe $b/gold/t7-write-test"
+c delete_gold "mc rm $b/gold/fact_orders/_delta_log/00000000000000000000.json"
+c ls_root "mc ls $b/"
+c ls_silver "mc ls $b/silver/"
+c ls_bronze "mc ls $b/bronze/"
+c cat_silver "mc cat $b/silver/customers/_delta_log/00000000000000000000.json"
+c make_bucket "mc mb ro/t7-test-bucket"
+c admin "mc admin info ro"
+' 2>/dev/null | tr -d '\r')
+# Root alias afterwards: the write test left nothing, the gold commit is still there.
+t7_after=$(MCSH "mc ls local/$BUCKET/gold/t7-write-test 2>/dev/null | wc -l; mc stat local/$BUCKET/gold/fact_orders/_delta_log/00000000000000000000.json >/dev/null 2>&1 && echo kept || echo GONE" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
+t7_ro_ok=1; t7_ro_msg=""
+for chk in ls_gold ls_gold_log cat_gold; do
+    read -r _ rc _ <<<"$(printf '%s\n' "$t7_ro" | awk -v n="$chk" '$1 == n')"
+    [ "${rc:-x}" = 0 ] && t7_ro_msg="$t7_ro_msg $chk=allowed" || { t7_ro_ok=0; t7_ro_msg="$t7_ro_msg $chk=FAILED(rc=${rc:-none})"; }
+done
+for chk in write_gold delete_gold ls_root ls_silver ls_bronze cat_silver make_bucket admin; do
+    read -r _ rc den <<<"$(printf '%s\n' "$t7_ro" | awk -v n="$chk" '$1 == n')"
+    if [ -n "${rc:-}" ] && [ "$rc" != 0 ] && [ "${den:-0}" -gt 0 ]; then t7_ro_msg="$t7_ro_msg $chk=denied"
+    else t7_ro_ok=0; t7_ro_msg="$t7_ro_msg $chk=NOT-DENIED(rc=${rc:-none},denied=${den:-})"; fi
+done
+[ "$t7_after" = "0 kept " ] || t7_ro_ok=0
+if [ "$t7_ro_ok" = 1 ]; then
+    pass T7-AC4 "dashboard key:$t7_ro_msg | root: gold/t7-write-test absent, gold commit kept"
+else
+    fail T7-AC4 "${t7_ro_msg# } | root after: [$t7_after] (want '0 kept')"
+fi
+
+# T7-AC5 – only the dashboard key in the container: no root / Spark variables, the key ID is the configured dashboard
+# key (compared by hash inside the shell, never printed), and MinIO lists only the read-only policy for it.
+t7_env=$($COMPOSE exec -T dashboard env 2>/dev/null | cut -d= -f1 | tr -d '\r')
+t7_forbidden=$(printf '%s\n' "$t7_env" | grep -cE '^(MINIO_ROOT_|SPARK_S3_)')
+# shellcheck disable=SC2016
+t7_key_cfg=$(MCSH 'printf "%s" "$DASHBOARD_S3_ACCESS_KEY" | sha256sum | cut -c1-16; mc admin user info local "$DASHBOARD_S3_ACCESS_KEY" | sed -n "s/^PolicyName: *//p"' 2>/dev/null | tr -d '\r')
+t7_key_hash=$(printf '%s\n' "$t7_key_cfg" | sed -n 1p); t7_key_policy=$(printf '%s\n' "$t7_key_cfg" | sed -n 2p)
+t7_svc_hash=$(printf '%s' "$($COMPOSE exec -T dashboard printenv AWS_ACCESS_KEY_ID 2>/dev/null | tr -d '\r')" | sha256sum | cut -c1-16)
+if [ "$t7_forbidden" = 0 ] && [ -n "$t7_key_hash" ] && [ "$t7_svc_hash" = "$t7_key_hash" ] && [ "$t7_key_policy" = lake-gold-ro ]; then
+    pass T7-AC5 "no MINIO_ROOT_*/SPARK_S3_* in the container | AWS_ACCESS_KEY_ID = DASHBOARD_S3_ACCESS_KEY (by hash) | its MinIO policy: $t7_key_policy"
+else
+    fail T7-AC5 "forbidden vars=$t7_forbidden key_match=$([ "$t7_svc_hash" = "$t7_key_hash" ] && echo yes || echo no) policy=[$t7_key_policy]"
+fi
+
+# T7-AC6 – minio-init created the dashboard user and policy (the final line names both; an old image would not).
+t7_init=$($COMPOSE logs --no-log-prefix minio-init 2>/dev/null)
+t7_init_last=$(printf '%s\n' "$t7_init" | tail -n 1)
+if printf '%s' "$t7_init_last" | grep -qE "^minio-init ok bucket=$BUCKET .* dashboard_user=[^ ]+ dashboard_policy=lake-gold-ro\$" \
+   && printf '%s\n' "$t7_init" | grep -q '^minio-init policy lake-gold-ro created/updated' \
+   && printf '%s\n' "$t7_init" | grep -qE '^minio-init policy lake-gold-ro (already )?attached to '; then
+    pass T7-AC6 "minio-init: policy lake-gold-ro created/updated, user created/updated, attached | last line: $(printf '%s' "$t7_init_last" | sed -E -e 's/spark_user=[^ ]+/spark_user=<masked>/' -e 's/dashboard_user=[^ ]+/dashboard_user=<masked>/')"
+else
+    fail T7-AC6 "last line: [$(printf '%s' "$t7_init_last" | sed -E -e 's/spark_user=[^ ]+/spark_user=<masked>/' -e 's/dashboard_user=[^ ]+/dashboard_user=<masked>/')] (image rebuilt? docker compose up -d --build)"
+fi
+
+# T7-AC7 – the numbers reconcile: the probe of the quiet window = the V7 Spark SQL on the same pinned gold versions
+# (spec V7). Exact: decimals compared as Decimal (to the cent / 4 dp), timestamps as epoch microseconds.
+t7_ac7=$(python3 - "$TMP/t7-probe.json" "$TMP/t5.tsv" "$t7_sql" <<'PY' 2>&1
+import json, sys
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+probe_path, tsv_path, sql_ran = sys.argv[1], sys.argv[2], sys.argv[3]
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+bad = []
+
+
+def check(ok, what):
+    if not ok:
+        bad.append(what)
+
+
+def rows(label):
+    out = []
+    for line in open(tsv_path, encoding="utf-8"):
+        parts = line.rstrip("\n").split("\t")
+        if parts[0] == label:
+            out.append([None if v == "NULL" else v for v in parts[1:]])
+    return out
+
+
+def dec(v):
+    return None if v is None else Decimal(v)
+
+
+def epoch(ts, unit):
+    return None if ts is None else (datetime.fromisoformat(ts.replace("Z", "+00:00")) - EPOCH) // unit
+
+
+try:
+    j = json.load(open(probe_path, encoding="utf-8"))
+except Exception as exc:  # no JSON = the probe failed; its stderr is printed by the caller
+    print("BAD probe output is not JSON (%s)" % type(exc).__name__)
+    sys.exit(0)
+if sql_ran != "1":
+    print("BAD V7 SQL not run (probe status=%s, a table version missing)" % j.get("status"))
+    sys.exit(0)
+check(j.get("status") == "ok", "status=%s" % j.get("status"))
+k = j.get("kpis") or {}
+m = (rows("t7k") or [[None] * 6])[0]
+m1 = dec(m[0])
+check(dec(k.get("revenue")) == m1, "M1 revenue")
+check(k.get("orders") == int(m[1] or -1), "M2 orders")
+check(k.get("non_cancelled_orders") == int(m[2] or -1), "non_cancelled_orders")
+check(k.get("cancelled_orders") == int(m[3] or -1), "cancelled_orders")
+check(dec(k.get("avg_order_value")) == dec(m[4]), "M3 avg_order_value")
+check(dec(k.get("cancellation_rate")) == dec(m[5]), "M4 cancellation_rate")
+# M5: every day with orders equal, every other axis day 0, axis length = dim_date days in [min, max], sum = M1
+sql_days = {int(r[0]): (dec(r[1]), int(r[2])) for r in rows("t7day")}
+pdays = j.get("revenue_by_day") or []
+axis = int((rows("t7axis") or [["-1"]])[0][0])
+check(len(pdays) == axis, "M5 axis %d != dim_date %d" % (len(pdays), axis))
+for d in pdays:
+    want = sql_days.get(d["date_key"], (Decimal(0), 0))
+    check((dec(d["revenue"]), d["orders"]) == want, "M5 day %s" % d["date_key"])
+check(set(sql_days) <= {d["date_key"] for d in pdays}, "M5 SQL days missing in the probe")
+check(sum((dec(d["revenue"]) for d in pdays), Decimal(0)) == m1, "M5 sum != M1")
+cross = int((rows("t7cross") or [["-1"]])[0][0])
+check(cross == 0 and (j.get("cross_check") or {}).get("daily_sales_diff_days") == 0,
+      "M5 cross-check agg_daily_sales sql=%d probe=%s" % (cross, (j.get("cross_check") or {}).get("daily_sales_diff_days")))
+# M6 / M7: same labels, sums and counts; sum = M1
+for name, label in (("revenue_by_category", "t7cat"), ("revenue_by_country", "t7cty")):
+    sql = {r[0]: (dec(r[1]), int(r[2])) for r in rows(label)}
+    got = {g["label"]: (dec(g["revenue"]), g["orders"]) for g in (j.get(name) or [])}
+    check(bool(sql) and got == sql, "%s groups differ (%d vs %d)" % (name, len(got), len(sql)))
+    check(sum((v[0] for v in got.values()), Decimal(0)) == m1, "%s sum != M1" % name)
+u = (rows("t7unk") or [[None, None]])[0]
+check([j.get("unknown_product_rows"), j.get("unknown_customer_rows")] == [int(u[0] or -1), int(u[1] or -1)], "unknown rows")
+# M10: counts and shares per status; statuses absent in SQL are 0 in the probe; sum = M2
+sql_st = {r[0]: (int(r[1]), dec(r[2])) for r in rows("t7st")}
+pst = j.get("status_distribution") or []
+for s in pst:
+    if s["status"] in sql_st:
+        check((s["orders"], dec(s["share"])) == sql_st[s["status"]], "M10 %s" % s["status"])
+    else:
+        check(s["orders"] == 0, "M10 %s not in SQL but %s" % (s["status"], s["orders"]))
+check(set(sql_st) <= {s["status"] for s in pst}, "M10 SQL status missing in the probe")
+check(sum(s["orders"] for s in pst) == k.get("orders"), "M10 sum != M2")
+# M11: date range to the microsecond
+dr = j.get("date_range") or {}
+r = (rows("t7dr") or [[None] * 4])[0]
+us = timedelta(microseconds=1)
+check([epoch(dr.get("from_ts"), us), epoch(dr.get("to_ts"), us), epoch(dr.get("data_time"), us), dr.get("order_days")]
+      == [int(r[0] or -1), int(r[1] or -1), int(r[2] or -1), int(r[3] or -1)], "M11 date range")
+# M9: SQL rows = probe minutes with filled=false; every other minute filled=true with 0 counters; minute count
+flow = j.get("order_flow") or {}
+ms = timedelta(milliseconds=1)
+CNT = ("new_orders_cnt", "to_paid_cnt", "to_shipped_cnt", "to_delivered_cnt", "to_cancelled_cnt", "purged_cnt", "events_cnt")
+mins = flow.get("minutes") or []
+n_real = 0
+if flow.get("flow_to") is None:
+    check(not mins and not rows("t7flow"), "M9 no closed window but minutes/rows present")
+else:
+    sql_f = {int(x[0]): (int(x[1]), dec(x[2]), int(x[3]), int(x[4]), int(x[5]), int(x[6]), int(x[7]), int(x[8]))
+             for x in rows("t7flow")}
+    n_real = len(sql_f)
+    for mm in mins:
+        key = epoch(mm["window_start"], ms)
+        got = (mm["new_orders_cnt"], dec(mm["new_orders_amount"])) + tuple(mm[c] for c in CNT[1:])
+        if mm["filled"]:
+            check(key not in sql_f and all(mm[c] == 0 for c in CNT) and dec(mm["new_orders_amount"]) == 0,
+                  "M9 filled minute %s" % mm["window_start"])
+        else:
+            check(sql_f.get(key) == got, "M9 minute %s" % mm["window_start"])
+    check(set(sql_f) <= {epoch(mm["window_start"], ms) for mm in mins}, "M9 SQL window missing in the probe")
+    span = (epoch(flow["flow_to"], ms) - epoch(flow["flow_from"], ms)) // 60000 + 1
+    check(len(mins) == span, "M9 minute count %d != %d" % (len(mins), span))
+lt = (rows("t7latest") or [[None, None]])[0]
+check([int(lt[0] or -1), dec(lt[1])] == [k.get("orders"), m1], "latest fact_orders != probe version (a commit since?)")
+v = ",".join("%s:%s" % (t, (j.get("tables") or {}).get(t, {}).get("version")) for t in
+             ("fact_orders", "dim_product", "dim_customer", "dim_date", "agg_daily_sales", "agg_order_flow_1m"))
+summary = ("M1=%s M2=%s M3=%s M4=%s | days=%d (axis) M6 groups=%d M7 groups=%d M10 sum=%d | M11 %s..%s data_time=%s | "
+           "M9 %d minutes (%d real) | unknown=%s/%s cross_check=0 | versions %s"
+           % (k.get("revenue"), k.get("orders"), k.get("avg_order_value"), k.get("cancellation_rate"), len(pdays),
+              len(j.get("revenue_by_category") or []), len(j.get("revenue_by_country") or []),
+              sum(s["orders"] for s in pst), dr.get("from_ts"), dr.get("to_ts"), dr.get("data_time"), len(mins), n_real,
+              j.get("unknown_product_rows"), j.get("unknown_customer_rows"), v))
+print(("OK " if not bad else "BAD " + "; ".join(bad[:8]) + " | ") + summary)
+PY
+)
+if [ "$t7_probe_rc" = 0 ] && [ "${t7_ac7%% *}" = OK ]; then
+    pass T7-AC7 "probe = gold SQL on the quiet stack (probe rc=0, ${t7_probe_ms} ms): ${t7_ac7#OK }"
+else
+    fail T7-AC7 "probe rc=$t7_probe_rc: ${t7_ac7#BAD } | probe stderr: $(tail -n 3 "$TMP/t7-probe.err" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+fi
+
+# T7-AC8 – every panel present: headless AppTest render of the real page on the live lake (dashboard.apptest_check
+# asserts tiles, the 6 panel titles, no "funnel", no exception, tiles = its own snapshot; exit 0/1 + one summary line).
+$COMPOSE run --rm --no-deps -T --entrypoint python dashboard -m dashboard.apptest_check >"$TMP/t7-apptest.out" 2>"$TMP/t7-apptest.err"
+t7_at_rc=$?
+t7_at_line=$(grep -v '^[[:space:]]*$' "$TMP/t7-apptest.out" | tail -n 1 | cut -c1-400)
+if [ "$t7_at_rc" = 0 ]; then
+    pass T7-AC8 "AppTest render: $t7_at_line"
+else
+    fail T7-AC8 "apptest rc=$t7_at_rc: ${t7_at_line:-<no output>} | stderr: $(tail -n 3 "$TMP/t7-apptest.err" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+fi
+
+# T7-AC11 – load time and memory: the probe's own refresh duration (a full first read of all 6 tables, N2: first render
+# <= 10 s) and the peak of the dashboard server and of its one-shot containers (probe/AppTest) < 90 % of mem_limit
+# (B3 rule for the service, like T5-AC21). The sampler data covers the whole test run.
+t7_dur=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("duration_ms", ""))' "$TMP/t7-probe.json" 2>/dev/null)
+dash_limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$($COMPOSE ps -q dashboard)" 2>/dev/null)
+read -r t7_srv_pct t7_srv_mib t7_run_mib <<<"$(python3 -c '
+import sys, re
+path, prefix = sys.argv[1], sys.argv[2]
+UNIT = {"B": 1 / 2**20, "KiB": 1 / 1024, "kB": 1 / 1024, "MiB": 1, "MB": 1, "GiB": 1024, "GB": 1024}
+def mib(text):
+    m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", text.strip())
+    return float(m.group(1)) * UNIT.get(m.group(2), 1) if m else 0.0
+pct = srv = run = 0.0
+for line in open(path):
+    parts = line.strip().split(";")
+    if len(parts) != 3: continue
+    name, usage, p = parts
+    if re.fullmatch(re.escape(prefix) + r"-dashboard-[0-9]+", name):
+        srv = max(srv, mib(usage.split("/")[0])); pct = max(pct, float(p.rstrip("%") or 0))
+    elif name.startswith(prefix + "-dashboard-run-"):
+        run = max(run, mib(usage.split("/")[0]))
+print("%.1f %.0f %.0f" % (pct, srv, run))' "$TMP/stats.txt" "${spark_name%-spark-*}" 2>/dev/null)"
+effpct dashboard "${t7_srv_pct:-0}"; t7_srv_eff=$EFF; t7_srv_note=$B3_NOTE
+# The probe/AppTest one-shots usually finish within one 2-s sampler interval: then they were never sampled, and the
+# line says so instead of printing a peak of 0 (their memory is measured in the release, ADR 0007 P8).
+if [ "${t7_run_mib:-0}" -gt 0 ] 2>/dev/null; then t7_run_txt="${t7_run_mib}MiB (< 90%)"; else t7_run_txt="not sampled (shorter than the 2 s sampler)"; fi
+if [ -n "$t7_dur" ] && [ "$t7_dur" -le 10000 ] 2>/dev/null && [ "${dash_limit:-0}" -gt 0 ] && [ "${t7_srv_mib:-0}" -gt 0 ] \
+   && python3 -c 'import sys; a = [float(x) for x in sys.argv[1:]]; sys.exit(0 if a[0] < 90 and a[1] < 0.9 * a[2] else 1)' \
+        "$t7_srv_eff" "${t7_run_mib:-0}" "$(( dash_limit / 1048576 ))"; then
+    pass T7-AC11 "probe refresh ${t7_dur} ms (<= 10000) | server peak ${t7_srv_mib}MiB = ${t7_srv_pct}%${t7_srv_note} of $(( dash_limit / 1048576 ))MiB | one-shot (probe/AppTest) peak $t7_run_txt"
+else
+    fail T7-AC11 "probe duration_ms=[$t7_dur] server peak ${t7_srv_mib:-?}MiB=${t7_srv_pct:-?}%${t7_srv_note} one-shot peak ${t7_run_mib:-?}MiB limit=${dash_limit:-<none>}"
+fi
+
+# T7-AC12 – no secret and no PII in the dashboard + minio-init logs, the probe JSON and the AppTest output (T5-AC22
+# method). The secrets are read into shell variables (printenv) and never printed; git grep of the dashboard secret.
+# shellcheck disable=SC2034  # read indirectly via ${!v} below
+s_dash=$($COMPOSE exec -T dashboard printenv AWS_SECRET_ACCESS_KEY 2>/dev/null | tr -d '\r')
+{ $COMPOSE logs --no-log-prefix dashboard minio-init 2>/dev/null; cat "$TMP/t7-probe.out" "$TMP/t7-probe.err" \
+    "$TMP/t7-apptest.out" "$TMP/t7-apptest.err" 2>/dev/null; } >"$TMP/t7-logs.txt"
+ac12_ok=1; ac12_msg=""
+for v in s_dash s_root s_spark; do
+    val=${!v:-}
+    if [ -z "$val" ]; then ac12_ok=0; ac12_msg="$ac12_msg ${v#s_}_secret=<could not read>;"; continue; fi
+    in_logs=$(grep -cF -- "$val" "$TMP/t7-logs.txt")
+    [ "$in_logs" = 0 ] || ac12_ok=0
+    if [ "$v" = s_dash ]; then
+        in_git=$(git -C "$(dirname "$0")/.." grep -lF -- "$val" 2>/dev/null | wc -l)
+        [ "$in_git" = 0 ] || ac12_ok=0
+        ac12_msg="$ac12_msg dash_secret: logs=$in_logs git_files=$in_git;"
+    else
+        ac12_msg="$ac12_msg ${v#s_}_secret: logs=$in_logs;"
+    fi
+done
+t7_emails=$(grep -c '@example.com' "$TMP/t7-logs.txt")
+[ "$t7_emails" = 0 ] || ac12_ok=0
+t7_names=""
+while read -r n; do
+    [ -n "$n" ] || continue
+    c=$(grep -cwF -- "$n" "$TMP/t7-logs.txt"); t7_names="$t7_names $n=$c"
+    [ "$c" = 0 ] || ac12_ok=0
+done <<<"$(echo "SELECT DISTINCT last_name FROM customers ORDER BY 1 LIMIT 5" | PSQL 2>/dev/null)"
+[ "$(printf '%s' "$t7_names" | wc -w)" = 5 ] || ac12_ok=0
+if [ "$ac12_ok" = 1 ]; then
+    pass T7-AC12 "$ac12_msg @example.com=0 | surnames:$t7_names (dashboard + minio-init logs, probe JSON, AppTest output)"
+else
+    fail T7-AC12 "$ac12_msg @example.com=$t7_emails | surnames:${t7_names:- <none read>}"
+fi
+unset s_dash
 
 echo
 if [ "$FAILS" -eq 0 ]; then

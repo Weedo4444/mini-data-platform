@@ -1,0 +1,13 @@
+# Top-level pins of the dashboard image (ADR 0007 section 1): every package the code imports directly, nothing else.
+# requirements.txt is the hashed lock generated from this file IN THE PINNED BASE IMAGE (same Python, same platform
+# wheels as the build), from the repository root:
+#   docker run --rm -v "$PWD/dashboard":/w:Z -w /w --user "$(id -u):$(id -g)" -e HOME=/tmp \
+#     python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 \
+#     sh -c 'python -m venv /tmp/v && /tmp/v/bin/pip install -q pip-tools==7.7.0 && /tmp/v/bin/pip-compile \
+#       --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url -o requirements.txt requirements.in'
+# Regenerate only together with an ADR note (2026-12-06: 38 packages, 1136 hashes).
+streamlit==1.67.0
+deltalake==1.6.6
+pyarrow==26.0.1
+pandas==3.1.1
+altair==6.3.0

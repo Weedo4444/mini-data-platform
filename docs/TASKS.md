@@ -31,3 +31,12 @@ Objective: develop a mini data platform using Docker containers that simulates a
 ## Task 6: Automating Deployment & Ensuring Reliability
 - Fully automated docker-compose.yml with all services.
 - Updated documentation on how to deploy the project from scratch.
+
+## Task 7: Dashboard
+- Streamlit service `dashboard` (127.0.0.1:8501) reading gold Delta tables from MinIO via the `deltalake` library
+  with a dedicated read-only MinIO access key.
+- Shows: KPI tiles (revenue, orders, avg order value, cancellation rate), revenue over time, revenue by product
+  category and customer country (fact_orders joined with dims), live order flow per minute, status funnel,
+  data freshness. Auto-refresh.
+- Part of docker compose, healthcheck, pinned versions, README section, smoke test section.
+- No changes to Tasks 1–6 data contracts.

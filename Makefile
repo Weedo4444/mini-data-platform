@@ -9,7 +9,8 @@ GROUP ?= shop-cdc-printer
         up down reset clean-start logs ps psql cdc-register cdc-restart cdc-status topics subjects test \
         consume consume-json consumer-logs groups consumer-test test-ac14 \
         spark-logs spark-test spark-sql spark-reset test-ac13 \
-        lake-ls gold gold-logs lake-optimize
+        lake-ls gold gold-logs lake-optimize \
+        dashboard-test dashboard-probe dashboard-logs
 
 # A bare `make` only prints the help: starting the stack is always an explicit `make up` (Task 6 F9).
 .DEFAULT_GOAL := help
@@ -20,7 +21,7 @@ help: ## list all targets with their description (default goal)
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | sort \
 		| awk 'BEGIN {FS = ":.*## "} {printf "  %-16s %s\n", $$1, $$2}'
 
-env: ## create .env from .env.example with random secrets + MinIO access keys (never overwrites an existing .env)
+env: ## create .env with 7 random values; appends missing keys to an existing .env, never changes a line
 	python3 infra/make_env.py
 
 # Static and offline (no stack, no network, no .env needed), < 1 min; CI job `check` runs exactly this. Every step
@@ -60,20 +61,23 @@ status: ## one-screen health + pipeline freshness overview (read-only; exit 0 = 
 SIMULATOR_TEST_CMD = bash infra/simtest/run.sh
 CONSUMER_TEST_CMD = $(COMPOSE) run --rm --no-deps -T --entrypoint python consumer -m unittest discover -s consumer/tests -t . -v
 SPARK_TEST_CMD = $(COMPOSE) run --rm --no-deps -T -e SPARK_DRIVER_MEMORY=512m --entrypoint python3 spark -m unittest discover -s tests -t . -v
+# Runner `python -m tests` (dashboard/tests/__main__.py): discover + run, exit 0/1 via os._exit (ADR 0007 section 4).
+DASHBOARD_TEST_CMD = $(COMPOSE) run --rm --no-deps -T --entrypoint python dashboard -m tests
 
 # F14: all simulator tests incl. the advance_status SQL tests against a disposable PostgreSQL (project mdp-simtest,
 # tmpfs, no host port, random password, always `down -v`). Needs neither the stack nor .env.
 simulator-test: ## simulator unit tests incl. the DB tests, in the simulator image against a throwaway PostgreSQL
 	$(SIMULATOR_TEST_CMD)
 
-# Sequential (memory) and all three even if one fails; exit 0 only if all three pass. No host Python.
-unit-test: ## all unit tests (simulator incl. DB, consumer, spark) in containers; prints one summary line
-	@s=0; c=0; p=0; \
+# Sequential (memory) and all four even if one fails; exit 0 only if all four pass. No host Python.
+unit-test: ## all unit tests (simulator incl. DB, consumer, spark, dashboard) in containers; prints one summary line
+	@s=0; c=0; p=0; d=0; \
 	$(SIMULATOR_TEST_CMD) || s=$$?; \
 	$(CONSUMER_TEST_CMD) || c=$$?; \
 	$(SPARK_TEST_CMD) || p=$$?; \
-	echo "unit-test: simulator=$$s consumer=$$c spark=$$p"; \
-	[ $$s -eq 0 ] && [ $$c -eq 0 ] && [ $$p -eq 0 ]
+	$(DASHBOARD_TEST_CMD) || d=$$?; \
+	echo "unit-test: simulator=$$s consumer=$$c spark=$$p dashboard=$$d"; \
+	[ $$s -eq 0 ] && [ $$c -eq 0 ] && [ $$p -eq 0 ] && [ $$d -eq 0 ]
 
 # --- Tasks 1-5 ------------------------------------------------------------------------------------------------------
 
@@ -251,6 +255,22 @@ lake-optimize: ## stop spark + gold, OPTIMIZE bronze/silver + VACUUM all lake ta
 	@rc=0; $(COMPOSE) run --rm --no-deps -T -e SPARK_DRIVER_MEMORY=512m --entrypoint python3 spark - <infra/lake_optimize.py || rc=$$?; \
 	$(COMPOSE) start spark gold || rc=1; \
 	exit $$rc
+
+# --- Task 7: dashboard (ADR 0007 sections 9-10) -------------------------------------------------------------------
+# One-shots run in a throwaway `compose run` container of the dashboard image (own 512m limit, same env and read-only
+# key as the service, no published port), never `exec` in the server (ADR 0007 O8: memory of the server's cgroup).
+# --no-deps: never starts or recreates other services; the probe needs minio running. -T: output can be piped.
+
+dashboard-test: ## dashboard unit tests (unittest, offline, local Delta fixtures) inside the dashboard image
+	$(DASHBOARD_TEST_CMD)
+
+# Exit code = the probe's: 0 = ok or waiting (no gold yet), 1 = lake unreachable / access denied, 2 = config error.
+# The JSON holds aggregates only (no row values, no credentials): make dashboard-probe > /tmp/t7-probe.json
+dashboard-probe: ## print the dashboard metrics as one JSON object (same functions as the page) and exit
+	@$(COMPOSE) run --rm --no-deps -T --entrypoint python dashboard -m dashboard.probe
+
+dashboard-logs: ## follow the dashboard (start line, one `dashboard refresh` line per refresh while a page is open)
+	$(COMPOSE) logs -f dashboard
 
 test: ## smoke test of the running stack (PASS/FAIL per check, exit 0 only if all pass)
 	COMPOSE="$(COMPOSE)" BUCKET="$(BUCKET)" bash infra/smoke_test.sh

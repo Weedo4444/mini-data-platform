@@ -1,7 +1,7 @@
 # Mini Data Platform
 
 Simulated business process → PostgreSQL → Debezium → Kafka (+ Schema Registry) → Spark Structured Streaming
-→ MinIO (Delta Lake), all in Docker. Built by a team of AI agents (Claude Code) following the data-team
+→ MinIO (Delta Lake) → Streamlit dashboard, all in Docker. Built by a team of AI agents (Claude Code) following the data-team
 roles and handovers from the course – see [docs/team.md](docs/team.md) and [docs/agent-log.md](docs/agent-log.md).
 
 ## Status
@@ -12,6 +12,9 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 - [x] Task 4 – Spark Structured Streaming – [release report](docs/handovers/task-4-release.md)
 - [x] Task 5 – MinIO + Delta Lake – [release report](docs/handovers/task-5-release.md)
 - [x] Task 6 – Automation & reliability – [release report](docs/handovers/task-6-release.md)
+- [x] Task 7 – Dashboard (Streamlit on gold, read-only key) – see [Dashboard](#dashboard),
+  [release report](docs/handovers/task-7-release.md). Pending: Head of Data browser check (T7-AC10), UAT sign-off
+  (T7-AC20), the Docker-daemon-restart step of T7-AC17, and CI on the PR
 
 ## Architecture
 
@@ -47,12 +50,16 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
    └──────────────────────────────┘            ┌──────┴───────┐ gold star schema (dim_customer, dim_product,
                                                │     gold     │ dim_date, fact_orders, agg_daily_sales)
                                                └──────────────┘
+   ┌──────────────────────────┐  reads gold/ only (delta-rs, read-only key, policy lake-gold-ro),
+   │ dashboard (Streamlit)    │ ◀── minio   every 30 s while a page is open; KPIs, charts, freshness
+   │ http://localhost:8501    │
+   └──────────────────────────┘
 ```
 
-All 12 services run in one compose project (`name: mini-data-platform`) on one user-defined network `platform`.
+All 13 services run in one compose project (`name: mini-data-platform`) on one user-defined network `platform`.
 Containers talk to each other by service name (`postgres:5432`, `kafka:29092`, `schema-registry:8081`,
 `connect:8083`, `minio:9000`); the host reaches the published ports on `127.0.0.1` only. Decisions per task:
-[ADR 0001](docs/adr/0001-task-1-source-db-and-simulator.md) … [ADR 0006](docs/adr/0006-task-6-automation-reliability.md).
+[ADR 0001](docs/adr/0001-task-1-source-db-and-simulator.md) … [ADR 0007](docs/adr/0007-task-7-dashboard.md).
 
 **Service inventory** (derived from `docker compose config`; every service: `json-file` logs `10m × 3`, network
 `platform`, no CPU limit; long-running services `restart: unless-stopped` + healthcheck, one-shots `on-failure:3`):
@@ -68,14 +75,17 @@ Containers talk to each other by service name (`postgres:5432`, `kafka:29092`, `
 | `cdc-watchdog` | `curlimages/curl:8.23.0` | restarts a FAILED connector/task when Postgres is reachable; gives up loudly after 6 attempts | – | bind `./connect:/connect:ro,z` | connect healthy | 32m |
 | `consumer` | `mini-data-platform-consumer:1.0.0` (built from `consumer/`) | prints the decoded CDC events | – | – | kafka, schema-registry healthy | 256m |
 | `minio` | `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` (built from pinned source, `infra/minio/`) | S3 object store for the Delta lake | 9000 (S3), 9001 (console) | volume `minio_data` | – | 768m |
-| `minio-init` | `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` | one-shot: bucket `lake`, policy `lake-rw`, Spark user, exits 0 | – | tmpfs `/tmp` | minio healthy | 256m |
+| `minio-init` | `mini-data-platform-minio:RELEASE.2025-10-15T17-29-55Z` | one-shot: bucket `lake`, policy `lake-rw` + Spark user, policy `lake-gold-ro` + dashboard user, exits 0 | – | tmpfs `/tmp` | minio healthy | 256m |
 | `spark` | `mini-data-platform-spark:1.0.0` (built from `spark/`) | streaming job: bronze, silver, `gold/agg_order_flow_1m` | 4040 (Spark UI) | – (checkpoints in MinIO) | kafka, schema-registry, minio healthy; minio-init completed | 2g |
 | `gold` | `mini-data-platform-spark:1.0.0` (same image as `spark`) | periodic batch job: gold star schema | – | – | minio healthy; minio-init completed | 1536m |
+| `dashboard` | `mini-data-platform-dashboard:1.1.0` (built from `dashboard/`) | Streamlit page on the gold layer (read-only key) | 8501 | – (stateless; `read_only`, tmpfs `/tmp`) | minio healthy; minio-init completed | 512m |
 
 Named volumes: `pg_data`, `kafka_data`, `minio_data` (Docker names them `mini-data-platform_<name>`). Every other
 path an image declares as `VOLUME` is covered by a tmpfs, so `down` + `up` never leaves anonymous volumes behind.
-Project images carry the platform release tag `1.0.0` (semver: patch = fix without a contract change, minor = new
-feature, major = needs `make spark-reset` / `make clean-start`); MinIO keeps its upstream release tag.
+Project images carry the platform release tag (semver: patch = fix without a contract change, minor = new feature,
+major = needs `make spark-reset` / `make clean-start`): `1.0.0` for the Task 6 images, `1.1.0` for the dashboard (Task 7,
+a new feature); images whose content did not change keep their tag. MinIO keeps its upstream release tag (its image is
+rebuilt in Task 7 because `minio-init.sh` changed; the server binary is the same).
 
 ## Deploy from scratch
 
@@ -94,7 +104,7 @@ feature, major = needs `make spark-reset` / `make clean-start`); MinIO keeps its
 | File permissions | clone with the default umask `022`: the containers run as non-root users and must read `data/` and `connect/` (a clone made under `umask 077` fails with `PermissionError`; fix: `chmod -R a+rX data connect`) |
 | SELinux (Fedora) | nothing to do: the bind mounts use the shared label `:z` |
 | Internet on the first build | Docker Hub, quay.io, Maven Central, packages.confluent.io, PyPI, GitHub, proxy.golang.org (the jars are SHA-256 checked, MinIO and `mc` are built from pinned source). Later starts need no internet |
-| Free host ports on `127.0.0.1` | 5432 Postgres, 9092 Kafka, 8081 Schema Registry, 8083 Kafka Connect, 4040 Spark UI, 9000 MinIO S3 API, 9001 MinIO console (or set `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `SCHEMA_REGISTRY_HOST_PORT`, `CONNECT_HOST_PORT`, `SPARK_UI_HOST_PORT`, `MINIO_API_HOST_PORT`, `MINIO_CONSOLE_HOST_PORT` in `.env`) |
+| Free host ports on `127.0.0.1` | 5432 Postgres, 9092 Kafka, 8081 Schema Registry, 8083 Kafka Connect, 4040 Spark UI, 9000 MinIO S3 API, 9001 MinIO console, 8501 dashboard (or set `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `SCHEMA_REGISTRY_HOST_PORT`, `CONNECT_HOST_PORT`, `SPARK_UI_HOST_PORT`, `MINIO_API_HOST_PORT`, `MINIO_CONSOLE_HOST_PORT`, `DASHBOARD_HOST_PORT` in `.env`) |
 
 The project name is fixed (`mini-data-platform`): a second clone on the same host uses the **same** containers and
 volumes. To test a fresh clone next to an existing stack, stop the old one first (`make down`, or `make reset` to wipe it).
@@ -102,15 +112,19 @@ volumes. To test a fresh clone next to an existing stack, stop the old one first
 **Steps**
 ```bash
 git clone <repo-url> mini-data-platform && cd mini-data-platform
-make env                 # creates .env (mode 600) with random passwords and MinIO access keys; prints key names only
-docker compose up -d     # builds the 5 project images on first use, then starts everything (or: make up)
+make env                 # creates .env (mode 600) with 7 random values (passwords, MinIO access keys); prints key names only
+docker compose up -d     # builds the 6 project images on first use, then starts everything (or: make up)
 docker compose ps -a     # wait: every service "(healthy)", connect-init and minio-init "Exited (0)"
 make status              # one-screen overview; exit 0 = all OK (else the last line names what is not OK yet)
-make test                # optional, ~9-12 min: end-to-end smoke test, run after >= 5 min of streaming
+make test                # optional, ~10-13 min: end-to-end smoke test, run after >= 5 min of streaming
+# then open the dashboard: http://localhost:8501 (numbers appear after the first gold run, ~2 min after the start)
 ```
-`make env` never overwrites an existing `.env`; it prints `make env: .env exists, kept unchanged` (plus a WARNING per
-key that still has the `.env.example` placeholder). To edit settings by hand instead: `cp .env.example .env` and set
-your own values (passwords ≥ 8 characters, `SPARK_S3_ACCESS_KEY` ≠ `MINIO_ROOT_USER`, alphanumerics recommended).
+`make env` never overwrites an existing `.env` and never changes one of its lines. If all generated keys are present
+it prints `make env: .env exists, kept unchanged`; if some are missing (e.g. the dashboard keys after a `git pull`) it
+**appends** them with random values and prints `make env: .env exists, appended: <KEY> …` (names only). Plus a WARNING
+per key that still has the `.env.example` placeholder. To edit settings by hand instead: `cp .env.example .env` and set
+your own values (passwords ≥ 8 characters, `SPARK_S3_ACCESS_KEY`, `DASHBOARD_S3_ACCESS_KEY` and `MINIO_ROOT_USER` all
+different, alphanumerics recommended).
 Without `.env`, `docker compose up -d` stops before creating anything:
 `required variable POSTGRES_USER is missing a value: set POSTGRES_USER in .env - run make env`.
 
@@ -119,7 +133,9 @@ What happens without any further command (start order enforced by healthchecks +
 only after the AVRO converter is loaded) → connect-init registers the Debezium connector `shop-postgres-cdc` (snapshot,
 then streaming) and `cdc-watchdog` starts watching it; minio → minio-init (bucket `lake`, policy, Spark user) →
 `spark` (waits for the Schema Registry subjects, creates the bronze/silver Delta tables, streams) and `gold` (first run
-`skipped` until silver exists, retries after ≤ 60 s, then every 5 min); `consumer` prints the decoded events.
+`skipped` until silver exists, retries after ≤ 60 s, then every 5 min); `consumer` prints the decoded events;
+`dashboard` starts after `minio-init` (its read-only key exists then) and shows "waiting for the first gold run" until
+gold is written.
 
 **Expected timings**
 
@@ -133,6 +149,10 @@ network). Times count from the `up` command.
 | connector `RUNNING` | ≤ +33 s (`connect-init` exits 0 only after `RUNNING`) | +31 s |
 | first bronze + silver rows | +48 s | +51 s |
 | first `gold run status=ok` with facts | +94 s | +97 s |
+
+Task 7 release (`make clean-start`, 13 services, `docs/handovers/task-7-release.md`): all healthy, inits `Exited (0)`
+at +46 s; `dashboard` healthy 2.6 s after `minio-init` exited; first `gold run status=ok` at +102 s; numbers on an open
+dashboard page at +129 s (next 30-s refresh).
 
 Disk after the first build: the 5 project images ≈ 5.3 GB (spark 2.4 GB, connect 2.2 GB; they share base layers with
 their base images), build cache several GB (`docker builder prune` frees it), volumes ≈ 60 MB real after 20 min (growth: see [Operations](#operations)).
@@ -167,7 +187,9 @@ make test                                          # smoke test: PASS/FAIL per c
 before the CDC checks; `SMOKE_T3_LATENCY_SEC` (default 90) – how long the T3-AC11 latency check collects new events
 (needs ≥ 20 orders events; raise it in a slow simulator mode), e.g. `SMOKE_T3_LATENCY_SEC=150 make test`.
 The Task 2 checks print as `AC2` … `AC11`, `AC22`, `LIVE`; the Task 3 checks are prefixed `T3-` (`T3-AC2` … `T3-AC8`, `T3-AC11`,
-`T3-AC20`), the Task 4 checks `T4-`, the Task 5 checks `T5-`, because every spec numbers its criteria from AC1.
+`T3-AC20`), the Task 4 checks `T4-`, the Task 5 checks `T5-`, the Task 7 checks `T7-`, because every spec numbers its
+criteria from AC1. The `T7-` section runs the dashboard probe inside the Task 5 quiet window (no extra stop) and
+compares every KPI with Spark SQL on the same gold versions (T7-AC7); it adds about 17–20 s (limit 90 s).
 The `T5-` section **stops the simulator for a quiet window** (`SMOKE_QUIET_SEC`, default 60 s; it is always started
 again, also on Ctrl-C) so that bronze, silver and gold can be compared with Kafka and Postgres exactly, and runs one gold
 batch like `make gold`. For T5-AC21 the memory sampler must cover ≥ 3 gold runs (`SMOKE_GOLD_RUNS`): if fewer were
@@ -175,7 +197,9 @@ sampled, the test restarts the idle `gold` service (it runs once at start) until
 waits for the service's run after the quiet window (`SMOKE_GOLD_WAIT_SEC`, default `GOLD_RUN_TIMEOUT_SEC` + 30 s = 270 s)
 and never restarts gold while a run may still be in progress: if that wait times out, T5-AC21 FAILs and says so. The lake
 bucket follows `S3_BUCKET` (environment, then `.env`, default `lake`), as in the Makefile targets.
-A full `make test` takes ~9–12 min on a stack that has streamed for ≥ 5 min (Task 5 release: 8.9–10.1 min over three runs).
+A full `make test` takes ~9–12 min on a stack that has streamed for ≥ 5 min (Task 5 release: 8.9–10.1 min over three runs;
+Task 7 release: 8 min 43 s, of which the `T7-` section is ≈ 16–20 s). Started earlier, it first waits until the stream
+is 5 min old (Task 7 release, started 2.5 min after a clean start: 11 min 23 s incl. a 126 s wait).
 
 **Simulator settings** (in `.env` or per command; see `docs/specs/task-1.md` for all values):
 ```bash
@@ -197,9 +221,9 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 | What | Command |
 |---|---|
 | List all make targets | `make` or `make help` |
-| Create `.env` with random secrets | `make env` (never overwrites) |
+| Create `.env` with random secrets | `make env` (never overwrites; appends missing generated keys) |
 | Health + freshness overview | `make status` (read-only; exit 0 = all OK) |
-| Static checks / all unit tests | `make check` / `make unit-test` (simulator incl. DB tests: `make simulator-test`) |
+| Static checks / all unit tests | `make check` / `make unit-test` (simulator incl. DB tests: `make simulator-test`; dashboard: `make dashboard-test`) |
 | Start / rebuild | `make up` (`docker compose up -d --build`) |
 | Stop, keep data | `make down` (`docker compose down`) |
 | Stop and delete all data of this project | `make reset` (`docker compose down -v`) |
@@ -224,6 +248,7 @@ docker compose up -d --force-recreate simulator                   # ... then IMM
 | Compact / clean up the lake (manual) | `make lake-optimize` (OPTIMIZE bronze + silver, VACUUM all, 7-day retention) |
 | Spark unit tests (offline) | `make spark-test` |
 | Spark robustness test (Task 4 AC13 / Task 5 AC24, scratch topic + prefix) | `make test-ac13` (`infra/t4_ac13.sh`) |
+| Dashboard | <http://localhost:8501>; `make dashboard-logs`; `make dashboard-probe` (the page's numbers as JSON) |
 
 **Common problems**
 - `port is already allocated` → another Postgres uses 5432: set `POSTGRES_HOST_PORT=55432` in `.env`.
@@ -691,10 +716,100 @@ arro3.core.Table
 ```
 (`s3://` is delta-rs' scheme for the same bucket; with another `MINIO_API_HOST_PORT` change the endpoint.)
 
+## Dashboard
+
+**URL: <http://localhost:8501>** (host port `DASHBOARD_HOST_PORT`, bound to `127.0.0.1` only; no login). The service
+`dashboard` (Streamlit, [ADR 0007](docs/adr/0007-task-7-dashboard.md), spec `docs/specs/task-7.md`) starts with
+`docker compose up -d` and reads **only the gold layer** of the lake with the `deltalake` library (delta-rs), using its
+own **read-only MinIO key** (`DASHBOARD_S3_ACCESS_KEY` / `DASHBOARD_S3_SECRET_KEY`, policy `lake-gold-ro`: list and read
+`gold/`, nothing else; it cannot see silver/bronze, which hold PII, and cannot write or delete). The root and Spark keys
+are never given to the container. It keeps no state and never writes to the lake.
+
+**What the page shows** (one definition each = spec metrics M1–M11; all times UTC, amounts with 2 decimals and a
+thousands separator, no currency symbol). **"All time" means since the last clean start**: the caption above the tiles
+says which data that is.
+
+| Panel | Definition (source: `gold/fact_orders` + dims, one snapshot per refresh) |
+|---|---|
+| Data date range (caption, M11) | "Data from `<first order_ts>` to `<last order_ts>` UTC (since the last clean start)", plus the data time = newest `status_ts`; "no orders yet" while gold is empty |
+| Revenue (M1) | sum of `revenue_amount` = `total_amount` of every non-cancelled order, **including unpaid `NEW` orders** (Task 1 definition) |
+| Orders (M2) | number of orders ever created, cancelled and purged ones included |
+| Avg order value (M3) | Revenue / number of non-cancelled orders, rounded half-up to 2 dp; `–` when there is none |
+| Cancellation rate (M4) | cancelled orders / all orders (a 4-dp fraction, shown as % with 2 dp); `–` on no orders. Never the mean of daily rates |
+| Revenue over time (M5) | revenue per UTC **order** day (not a payment date, gold has none); days without orders between the first and the last order day are shown as 0; the days add up to M1 |
+| Revenue by product category (M6) | revenue per `dim_product.category` (current category), `Unknown` last; adds up to M1 |
+| Revenue by customer country (M7) | revenue per `dim_customer.country`, `Unknown` last; adds up to M1 |
+| Live order flow per minute (M9) | from `gold/agg_order_flow_1m` (streaming): new orders (and status changes) per closed 1-minute window over the last `DASHBOARD_FLOW_MINUTES` (60); minutes without events = 0. **About 3 minutes behind real time by design** (1-min window + 2-min watermark). The caption names the latest closed minute; when no new orders arrive, the last minute stays open until the next order |
+| Status distribution (M10) | current status of every order, 5 bars in lifecycle order `NEW, PAID, SHIPPED, DELIVERED, CANCELLED`, count and share. A distribution of current states, not a funnel of transitions |
+| Data freshness (M8) | per gold table: version read, last data write and its age (the gold batch tables count `WRITE` commits, the streaming order-flow table also `STREAMING UPDATE`; maintenance commits such as `VACUUM` never count); `OK` ≤ 2 × `GOLD_INTERVAL_SEC` + 60 s (660 s), else `STALE`; order flow `LIVE` (newest closed minute ≤ 5 min old) or `QUIET` (no new order events, not an error); the newest order change in gold; when the page itself last refreshed |
+
+**Refresh and lag.** The page re-reads gold every `DASHBOARD_REFRESH_SEC` (default 30 s) by itself, keeping the scroll
+position; a table is downloaded again only when its Delta version changed, and all open tabs share one read. The timer
+runs in the browser, so nothing is read while no page is open. KPIs follow the gold batch job: **up to ~5 min (one gold
+interval) plus the run time behind Postgres**; the order-flow chart is ~3 min behind. `make gold` refreshes gold now.
+
+**On an empty lake** (right after a clean start or `make spark-reset`) every gold panel says "Waiting for the first gold
+run – gold is rebuilt every ~5 min" and the page stays healthy; the numbers appear by themselves after the next gold run.
+If MinIO is down or the key is rejected, one combined error banner ("Lake not reachable / access denied (`<exception
+class>`)", class name only) replaces the numbers until the next good refresh.
+
+**Commands**
+```bash
+docker compose ps dashboard           # running ... (healthy)
+curl -s http://127.0.0.1:8501/_stcore/health; echo      # ok
+make dashboard-logs                   # "dashboard start ..." and one "dashboard refresh status=ok versions=... duration_ms=..." per refresh while a page is open
+make dashboard-probe                  # the page's numbers as one JSON object (same functions, aggregates only), exit 0 ok/waiting, 1 lake error, 2 config error
+make dashboard-test                   # unit tests in the dashboard image (offline)
+docker compose restart dashboard      # safe at any time: stateless, the page reloads gold on its next refresh
+```
+`make dashboard-probe` and the tests run in a throwaway container of the dashboard image (own memory limit), never inside
+the running server.
+
+**Settings** (`.env`, all optional except the two keys; after a change `docker compose up -d dashboard`):
+`DASHBOARD_REFRESH_SEC` (integer ≥ 10, default 30), `DASHBOARD_FLOW_MINUTES` (5…1440, default 60), `DASHBOARD_LOG_LEVEL`
+(`INFO`), `DASHBOARD_HOST_PORT` (8501). `GOLD_INTERVAL_SEC` is shared with the gold service, so the freshness threshold
+always matches the gold job. An invalid value makes the container exit 2 with `dashboard config error: <VARIABLE> …`.
+
+**Rotate the read-only key.** Change `DASHBOARD_S3_ACCESS_KEY` and/or `DASHBOARD_S3_SECRET_KEY` in `.env`, then
+`docker compose up -d minio-init dashboard` (minio-init creates/updates the user, the dashboard is recreated with the
+new key). A new access key creates a new user; remove the old one by hand:
+`docker compose run --rm --no-deps -T --entrypoint mc-local minio-init admin user rm local <old access key>`.
+
+**Troubleshooting**
+
+| Symptom | Check | Fix |
+|---|---|---|
+| Page does not load / blank | `docker compose ps dashboard`; `make dashboard-logs` | `(health: starting)`: wait ≤ 30 s. Exited 2: `dashboard config error: <VARIABLE>` → fix `.env`, `docker compose up -d dashboard`. Port taken: set `DASHBOARD_HOST_PORT` |
+| Banner "Lake not reachable / access denied (`<class>`)" (one banner for both causes) | `docker compose ps minio`; `docker compose logs minio-init \| tail -1` must end with `dashboard_user=… dashboard_policy=lake-gold-ro` | MinIO restarting / unhealthy: the page recovers on the next refresh by itself. minio-init line missing → the MinIO image is old: `docker compose up -d --build`; keys changed in `.env` → `docker compose up -d minio-init dashboard` |
+| "Waiting for the first gold run" for > 10 min | `make gold-logs`; `make status` | gold job problem (see [Operations](#operations)); `make gold` |
+| Freshness `STALE` | `make status` | the gold service is not finishing runs: `make gold-logs` |
+| Order flow `QUIET` | `docker compose ps simulator` | no new orders (simulator stopped or `SIM_MAX_EVENTS` reached): expected, not a fault |
+
 ## Upgrading an existing stack
 
 Not needed for a fresh clone (see [Deploy from scratch](#deploy-from-scratch)).
 
+- **From Task 6 to Task 7 (dashboard, release `1.1.0`)** – in this order, no clean start, no data change:
+  ```bash
+  git pull
+  make env                     # appends DASHBOARD_S3_ACCESS_KEY and DASHBOARD_S3_SECRET_KEY to your .env (random values)
+  docker compose up -d --build # rebuilds the MinIO image (minio-init.sh changed) and builds the dashboard
+  ```
+  `make env` prints `make env: .env exists, appended: DASHBOARD_S3_ACCESS_KEY DASHBOARD_S3_SECRET_KEY`; every existing
+  line of `.env` stays byte-identical (the two keys are added at the end, mode stays `600`). **Until `make env` has run,
+  every `docker compose` command (also `ps`, `logs`, `down`) stops with** `required variable DASHBOARD_S3_ACCESS_KEY is
+  missing a value: set DASHBOARD_S3_ACCESS_KEY in .env - run make env`: the new keys are required like every other
+  secret, so a missing key can never start the dashboard half-configured. Manual alternative to `make env`:
+  ```bash
+  printf 'DASHBOARD_S3_ACCESS_KEY=dash-%s\nDASHBOARD_S3_SECRET_KEY=%s\n' \
+    "$(LC_ALL=C tr -dc A-Za-z0-9 </dev/urandom | head -c 14)" "$(LC_ALL=C tr -dc A-Za-z0-9 </dev/urandom | head -c 32)" >> .env
+  ```
+  `--build` matters: the MinIO image keeps its tag but its init script now also creates the dashboard user; without the
+  rebuild the old `minio-init` runs and the page shows the "Lake not reachable / access denied" banner. Check: `docker compose logs minio-init | tail -1`
+  ends with `dashboard_user=… dashboard_policy=lake-gold-ro`. Rollback: check out the Task 6 release and
+  `docker compose up -d --build --remove-orphans`; the two appended `.env` lines are then ignored, the read-only user
+  and policy stay in MinIO (harmless; remove with `… mc-local minio-init admin user rm local <key>` and
+  `… admin policy rm local lake-gold-ro`).
 - **From Task 5 to Task 6 (release `1.0.0`):** `git pull`, then `docker compose up -d --build` (a rolling update: every
   container is recreated once because the logging and limit settings changed; data stays). New: the `cdc-watchdog`
   service, image tags `:1.0.0`. Compose keeps the anonymous volumes of a recreated container, so after this first
@@ -753,6 +868,7 @@ lines are OK and 2 otherwise (GNU make reports every failure as 2). For the exac
 | Gold run killed / `gold run status=failed` | `make gold-logs` | auto: the next run (≤ 5 min) rewrites all five tables; now: `make gold` |
 | `minio-init` `Exited (1)`/`(2)`; `spark` and `gold` do not start | `docker compose logs minio-init` | exit 2 names a variable: fix `.env`, `docker compose up -d`; exit 1 = MinIO not ready: `docker compose up -d` (idempotent) |
 | `connect-init` exited non-zero | `docker compose logs connect-init` | `make cdc-register` (idempotent) |
+| Dashboard shows "access denied" / "waiting" / `STALE` | `make dashboard-logs`; `docker compose logs minio-init \| tail -1` | see [Dashboard troubleshooting](#dashboard) |
 | A service is `(unhealthy)` | `docker compose ps`; `docker compose logs <service>`; table below | Docker does **not** restart unhealthy containers: `docker compose restart <service>` after reading the log |
 | A service restarts in a loop | `docker inspect -f '{{.RestartCount}} {{.State.ExitCode}} {{.State.OOMKilled}}' $(docker compose ps -q <service>)` | exit 2 = configuration (`.env`); OOM = report with `docker stats --no-stream`; see the task runbooks below |
 | Docker daemon restarted / host rebooted | `make status` after ≈ 5 min | auto (needs `systemctl enable docker`): every `unless-stopped` service comes back; services retry until their dependencies are up; the one-shots do not re-run (their results persist); the watchdog heals the connector task (Task 6 release AC6: healthy ≤ 2.5 min after the restart). If a service is still found `Exited` and `make status` says it is `DOWN` (only possible if dockerd was aborted, see Known limitations): `docker compose up -d` (idempotent, starts only what is stopped; Spark resumes from the checkpoints, no loss) |
@@ -774,6 +890,7 @@ restarts an unhealthy container, ADR 0006 Q4 a)
 | `minio` | `/minio/health/live` | a full disk | Spark / gold errors |
 | `spark` | every query reported progress ≤ 60 s ago (waiting for SR counts as healthy) | – (a dead query exits the driver → restart) | restart policy, `make status` freshness |
 | `gold` | a run finished `ok`/`skipped` within 2 intervals + 60 s | one failed run | next run, `make status` |
+| `dashboard` | Streamlit's `/_stcore/health` answers `ok` (the web server is up) | lake reachability, gold freshness | the page's banner and "Data freshness" panel, `make status` (gold line) |
 | `connect-init`, `minio-init` | one-shots: exit code 0 | – | `make status` shows their exit codes |
 
 **Maintenance (manual, no schedule, Q8 a).** `make lake-optimize` stops `spark` + `gold`, compacts bronze and silver
@@ -797,8 +914,8 @@ So with the weekly `make lake-optimize` the lake stays at about 1–2 weeks of g
 
 **Test and check commands.** `make check` (static, offline: compose config, the convention check
 `infra/compose_check.py`, shell and Python syntax, `.env` not tracked), `make unit-test` (simulator incl. the
-`advance_status` DB tests on a throwaway PostgreSQL, consumer, Spark; prints
-`unit-test: simulator=<rc> consumer=<rc> spark=<rc>`), `make test` (smoke test of the running stack). CI
+`advance_status` DB tests on a throwaway PostgreSQL, consumer, Spark, dashboard; prints
+`unit-test: simulator=<rc> consumer=<rc> spark=<rc> dashboard=<rc>`), `make test` (smoke test of the running stack). CI
 (`.github/workflows/ci.yml`) runs `make check` and the unit tests on every pull request to `main`, without secrets.
 
 ## Known limitations
@@ -864,6 +981,12 @@ So with the weekly `make lake-optimize` the lake stays at about 1–2 weeks of g
   printf '[Service]\nTimeoutStopSec=120\n' | sudo tee /etc/systemd/system/docker.service.d/10-stop-timeout.conf
   sudo systemctl daemon-reload
   ```
+- **Dashboard (Task 7):** no login (loopback only, same model as the MinIO console); reads gold only, so it cannot show
+  anything that is not in gold (no payment dates, no per-order status history); refreshes only while a page is open
+  (the timer runs in the browser) and states freshness rather than alerting; KPIs lag Postgres by up to one gold
+  interval (~5 min) plus the run time, the order flow by ~3 min; "all time" = since the last clean start. Its MinIO key
+  can only read `gold/`, so CVE-2026-41145 / -40344 (writes with a known access key) give it no write path; the key ID
+  appears in the `minio-init` log like the Spark key.
 - **No backup** of the volumes; tested only on Linux x86_64; the Spark unit tests in CI build a ≈ 2 GB image without
   cache.
 - **Empty `console-consumer-*` groups** may appear after `make test`; they hold no offsets and expire by themselves.
