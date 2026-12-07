@@ -267,7 +267,7 @@ dashboard-test: ## dashboard unit tests (unittest, offline, local Delta fixtures
 # Exit code = the probe's: 0 = ok or waiting (no gold yet), 1 = lake unreachable / access denied, 2 = config error.
 # The JSON holds aggregates only (no row values, no credentials): make dashboard-probe > /tmp/t7-probe.json
 dashboard-probe: ## print the dashboard metrics as one JSON object (same functions as the page) and exit
-	$(COMPOSE) run --rm --no-deps -T --entrypoint python dashboard -m dashboard.probe
+	@$(COMPOSE) run --rm --no-deps -T --entrypoint python dashboard -m dashboard.probe
 
 dashboard-logs: ## follow the dashboard (start line, one `dashboard refresh` line per refresh while a page is open)
 	$(COMPOSE) logs -f dashboard

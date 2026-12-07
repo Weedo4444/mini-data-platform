@@ -417,7 +417,8 @@ services:
   minio-init:
     <<: *service-defaults
     # One-shot (ADR 0005 section 2, connect-init pattern): bucket ${S3_BUCKET:-lake}, policy lake-rw, Spark user; since
-    # Task 7 also policy lake-gold-ro + the dashboard user (ADR 0007 section 6); exits 0, idempotent (a second `up` on an existing volume exits 0 again). Also the MC helper of the Makefile:
+    # Task 7 also policy lake-gold-ro + the dashboard user (ADR 0007 section 6); exits 0, idempotent (a second `up`
+    # on an existing volume exits 0 again). Also the MC helper of the Makefile:
     # `docker compose run --rm --no-deps -T --entrypoint mc-local minio-init <mc args>`.
     build:
       context: ./infra/minio
