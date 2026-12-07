@@ -1,0 +1,9 @@
+2026-12-07 05:41:18.197 WARNING streamlit.runtime.scriptrunner_utils.script_run_context: Thread 'MainThread': missing ScriptRunContext! This warning can be ignored when running in bare mode.
+2026-12-07T05:41:18.898Z WARNING dashboard table missing table=gold/fact_orders
+2026-12-07T05:41:18.898Z WARNING dashboard table missing table=gold/dim_product
+2026-12-07T05:41:18.898Z WARNING dashboard table missing table=gold/dim_customer
+2026-12-07T05:41:18.898Z WARNING dashboard table missing table=gold/dim_date
+2026-12-07T05:41:18.898Z WARNING dashboard table missing table=gold/agg_daily_sales
+2026-12-07T05:41:18.898Z WARNING dashboard table missing table=gold/agg_order_flow_1m
+2026-12-07T05:41:18.899Z INFO dashboard refresh status=waiting versions=fact_orders:missing,dim_product:missing,dim_customer:missing,dim_date:missing,agg_daily_sales:missing,agg_order_flow_1m:missing reloaded=none duration_ms=56
+apptest ok status=waiting fact_orders=missing tiles=0 panels=6 funnel=0 elapsed_ms=801

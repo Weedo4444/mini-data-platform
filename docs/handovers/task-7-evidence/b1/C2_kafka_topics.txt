@@ -1,0 +1,26 @@
+# C2 Kafka: all topic names; partitions, RF, configs of the 3 CDC topics + heartbeat (no TopicId, no offsets)
+config __debezium-heartbeat.shop cleanup.policy=delete sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:cleanup.policy=delete, DEFAULT_CONFIG:log.cleanup.policy=delete}
+config __debezium-heartbeat.shop retention.ms=604800000 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:retention.ms=604800000}
+config shop.public.customers cleanup.policy=delete sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:cleanup.policy=delete, DEFAULT_CONFIG:log.cleanup.policy=delete}
+config shop.public.customers retention.ms=604800000 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:retention.ms=604800000}
+config shop.public.orders cleanup.policy=delete sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:cleanup.policy=delete, DEFAULT_CONFIG:log.cleanup.policy=delete}
+config shop.public.orders retention.ms=604800000 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:retention.ms=604800000}
+config shop.public.products cleanup.policy=delete sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:cleanup.policy=delete, DEFAULT_CONFIG:log.cleanup.policy=delete}
+config shop.public.products retention.ms=604800000 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:retention.ms=604800000}
+describe __debezium-heartbeat.shop partitions=1 replication_factor=1 configs=cleanup.policy=delete,min.insync.replicas=1,retention.ms=604800000
+describe shop.public.customers partitions=1 replication_factor=1 configs=cleanup.policy=delete,min.insync.replicas=1,retention.ms=604800000
+describe shop.public.orders partitions=1 replication_factor=1 configs=cleanup.policy=delete,min.insync.replicas=1,retention.ms=604800000
+describe shop.public.products partitions=1 replication_factor=1 configs=cleanup.policy=delete,min.insync.replicas=1,retention.ms=604800000
+partition __debezium-heartbeat.shop 0 leader=1 replicas=1 isr=1
+partition shop.public.customers 0 leader=1 replicas=1 isr=1
+partition shop.public.orders 0 leader=1 replicas=1 isr=1
+partition shop.public.products 0 leader=1 replicas=1 isr=1
+topic __consumer_offsets
+topic __debezium-heartbeat.shop
+topic _connect-configs
+topic _connect-offsets
+topic _connect-status
+topic _schemas
+topic shop.public.customers
+topic shop.public.orders
+topic shop.public.products
