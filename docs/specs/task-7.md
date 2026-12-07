@@ -357,10 +357,14 @@ Clock: `now` = the dashboard's UTC wall clock at the start of the refresh. Commi
 not set it, and by default Delta returns false for `s3a`, so today the newest commit of a gold table is always a
 `WRITE` (ADR 0007 §14 DR1 ruling, note N-M1). Any future maintenance commit (vacuum logging enabled, `OPTIMIZE` on
 gold) would make a dead gold job look fresh under a "newest commit" rule (same reasoning as Task 6 D2.3), so the
-`WRITE` rule stays as defence in depth. Therefore: **`last_write_ts(t)` = `timestamp` of the
-newest commit of table `t` whose `operation = 'WRITE'`**, found by reading the history newest-first with a small bound
-(≥ 10 commits; a gold `WRITE` is at most 3 commits back after one `lake-optimize`). No `WRITE` within the bound →
-`UNKNOWN`. The `_delta_log` is never listed in full (Task 6 D2 reading rule; delta-rs uses `_last_checkpoint`).
+data-commit rule stays as defence in depth. Therefore: **`last_write_ts(t)` = `timestamp` of the
+newest data commit of table `t`, where a data commit is `operation ∈ ('WRITE', 'STREAMING UPDATE')`**, found by
+reading the history newest-first with a small bound (≥ 10 commits; a gold data commit is at most 3 commits back after
+one `lake-optimize`). No data commit within the bound → `UNKNOWN`. The gold batch tables (S1/S2) only ever have
+`WRITE` commits. `STREAMING UPDATE` matters only for `agg_order_flow_1m`, which the streaming job writes; under a
+WRITE-only rule its `tables.agg_order_flow_1m.last_write_ts` would always be `UNKNOWN`. This is the same "data
+commit" rule as `infra/status/lake_probe.sh`, which excludes only `OPTIMIZE`/`VACUUM*` (code review nit 1, accepted
+build deviation). S3/S4 still come from the data columns `window_end` / `ingest_ts`. The `_delta_log` is never listed in full (Task 6 D2 reading rule; delta-rs uses `_last_checkpoint`).
 
 | # | Signal (row in the panel) | Definition | Threshold / status | Wording on the page |
 |---|---|---|---|---|
@@ -392,13 +396,16 @@ compute `T_gold`; it is configuration, not a secret and not a contract.
 | `RevenueByDay` | `calendar_date` (date), `date_key` (int), `revenue` (Decimal 2dp), `orders` (int) | 1 per day in range |
 | `RevenueByGroup` | `label` (str), `revenue` (Decimal 2dp), `orders` (int) | 1 per category / country |
 | `StatusCount` | `status` (str), `orders` (int), `share` (Decimal 4dp\|null) | 5 (+ unexpected) |
-| `FlowMinute` | `window_start`, `window_end` (datetime), the 8 counters (int), `new_orders_amount` (Decimal 2dp), `filled` (bool) | 1 per minute in `[flow_from, flow_to]` |
+| `FlowMinute` | `window_start`, `window_end` (datetime), the 7 counters `new_orders_cnt`, `to_paid_cnt`, `to_shipped_cnt`, `to_delivered_cnt`, `to_cancelled_cnt`, `purged_cnt`, `events_cnt` (int), plus `new_orders_amount` (Decimal 2dp), `filled` (bool) | 1 per minute in `[flow_from, flow_to]` |
 | `FreshnessRow` | `signal` (S1–S6), `table` (str\|null), `version` (int\|null), `ts` (datetime\|null), `age_sec` (int\|null), `status` (`OK`/`STALE`/`WAITING`/`LIVE`/`QUIET`/`UNKNOWN`/`INFO`) | 1 per signal |
 
 **Probe JSON (F9) – field names binding, aggregates only:** top level `status` (`ok` \| `waiting` \| `error`),
 `refreshed_ts`, `tables` {name → `TableRead`}, `kpis` (`Kpis`), `date_range`, `revenue_by_day`, `revenue_by_category`,
 `revenue_by_country`, `status_distribution`, `order_flow` {`flow_from`, `flow_to`, `minutes`: [...]},
-`freshness`, `unknown_product_rows`, `unknown_customer_rows`, `cross_check` {`daily_sales_diff_days`}. Decimals are
+`freshness`, `unknown_product_rows`, `unknown_customer_rows`, `cross_check` {`daily_sales_diff_days`}. Additive
+fields (accepted build deviation, code review nit 2; no PII, no secret): `duration_ms` (ADR 0007 §9), `error`
+(exception class only, on `status=error`), `last_success_ts` (time of the last successful refresh) and
+`tables.<t>.problem` (why a table is not `ok`, e.g. missing / contract mismatch). Decimals are
 printed as **JSON strings** (`"12345.67"`) so no float conversion can lose a cent; timestamps as ISO-8601 UTC with µs
 and `Z`; counts as integers. Never a row-level value (no `order_id`, no customer attribute), never a credential.
 
