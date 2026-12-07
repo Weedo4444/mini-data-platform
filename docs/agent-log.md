@@ -786,3 +786,7 @@ Format:
   - (3) I started the first `make test` 2.5 min after the clean start, so it included the stream-age wait. A second, timestamped run gave the like-for-like duration.
   - (4) The secret-pattern scan of the evidence hit `@example.com=0` labels (false positives); access-key patterns = 0.
 - Handover to: orchestrator → Head of Data. PENDING HUMAN: T7-AC10 (browser auto-refresh), T7-AC20 (UAT sign-off), T7-AC17 daemon restart (steps in the release report). After those, open the PR (CI = T7-AC13). Nothing committed or pushed.
+
+### 2026-12-07 – orchestrator – Task 7 open question R3 closed (trivial doc fix)
+- What: docs/handovers/task-7-release.md R3: the 2026-11-30 DELIVERED→CANCELLED UPDATE of seed order 1002 (cause of the Build-time T4-AC8 FAIL) was made by hand by the Head of Data for a presentation. The question is closed; the evidence in the build-integration and review reports stays as the historical record.
+- What went wrong: nothing.

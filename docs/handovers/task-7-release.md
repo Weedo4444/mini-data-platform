@@ -241,7 +241,7 @@ Reply "accepted" or list the changes. The orchestrator records the sign-off here
 |---|---|---|
 | R1 | `make dashboard-probe > file` wrote make's echoed command line before the JSON, so the documented redirect (Makefile comment) produced invalid JSON | **Fixed** in this release (`@` on the recipe, devops-owned Makefile); re-verified |
 | R2 | The smoke T7-AC11 line still prints `one-shot … not sampled` (review nit 6) | Release measured the one-shots directly (§4: 179 / 238 MiB). Backlog: measure `ru_maxrss` inside the one-shot in the smoke test |
-| R3 | The Build-time T4-AC8 FAIL (seed order 1002 DELIVERED→CANCELLED on 2026-11-30) | Gone after the clean start (T4-AC8 PASS twice). **Open question for the Head of Data:** who issued that UPDATE (no agent-log entry records it) |
+| R3 | The Build-time T4-AC8 FAIL (seed order 1002 DELIVERED→CANCELLED on 2026-11-30) | Gone after the clean start (T4-AC8 PASS twice). **Closed (2026-12-07):** the Head of Data made that UPDATE by hand for a presentation; not a defect |
 
 **Backlog (review nits not fixed here, owners per the review):**
 - nit 1 spec V5 and nit 2 spec V6 wording (data-modeler);
