@@ -13,8 +13,8 @@ roles and handovers from the course – see [docs/team.md](docs/team.md) and [do
 - [x] Task 5 – MinIO + Delta Lake – [release report](docs/handovers/task-5-release.md)
 - [x] Task 6 – Automation & reliability – [release report](docs/handovers/task-6-release.md)
 - [x] Task 7 – Dashboard (Streamlit on gold, read-only key) – see [Dashboard](#dashboard),
-  [release report](docs/handovers/task-7-release.md). Pending: Head of Data browser check (T7-AC10), UAT sign-off
-  (T7-AC20), the Docker-daemon-restart step of T7-AC17, and CI on the PR
+  [release report](docs/handovers/task-7-release.md). All ACs closed on 2026-12-07 (browser check, UAT, Docker-daemon
+  restart and CI on PR #7)
 
 ## Architecture
 

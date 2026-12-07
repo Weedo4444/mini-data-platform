@@ -5,7 +5,7 @@
 | Author | `devops-engineer`, 2026-12-07 |
 | Branch | `task-7-dashboard` at f95d512 plus the uncommitted release changes listed under "Changes" |
 | Review | round 1 **APPROVE**, 0 blocking, 10 nits (`docs/handovers/task-7-review.md`) |
-| Verdict | **RELEASE PASS (technical), merge waits for the Head of Data.** The clean start and `make test` were ALL PASS 47/47 twice, and T4-AC8 passes after the clean start: the Build-time FAIL was the pre-existing bronze row of 2026-11-30, not a regression. B1 = Task 6 fingerprints (C1–C8 identical). Every automatable release AC passed. **Pending human:** T7-AC10 (auto-refresh in your own browser), T7-AC20 (UAT sign-off), the Docker-daemon-restart step of T7-AC17. **Pending CI:** T7-AC13 CI part (no PR yet) |
+| Verdict | **RELEASE PASS – all ACs closed (2026-12-07).** The clean start and `make test` were ALL PASS 47/47 twice, and T4-AC8 passes after the clean start: the Build-time FAIL was the pre-existing bronze row of 2026-11-30, not a regression. B1 = Task 6 fingerprints (C1–C8 identical). Every automatable release AC passed. Closed after the merge of PR #7: T7-AC10 (Head of Data browser), T7-AC17 daemon restart, T7-AC20 (UAT accepted), T7-AC13 CI part – see "Post-merge closure" |
 | Stack state at handover | RUNNING: 11 long-running services healthy, `connect-init` and `minio-init` `Exited (0)`, all `RestartCount` 0, `OOMKilled` false, `make status` rc 0 (06:12:29Z) |
 
 ## Environment
@@ -165,7 +165,7 @@ No secret appears in the log. **PASS** (this closes the review's "second run NOT
 | `docker compose restart minio` (06:05:01Z, page open) | MinIO healthy after ≈ 2 s, the next refresh (06:05:03Z) `status=ok`; dashboard `RestartCount` 0, healthy; spark and gold healthy |
 | Access-error path (stands in for "MinIO down / key rejected" without stopping MinIO, which Task 6 did not cover) | one-shot probe with a wrong secret: rc 1, `status=error error=OSError`, `kpis` null, log `ERROR dashboard refresh status=failed error=OSError`; the secret is not echoed (0 hits). The page banner itself is covered by the unit tests |
 | `make lake-optimize` (06:05:37Z, 182 s, rc 0, page open) | 7 refreshes during and after it, all `status=ok` (70–165 ms); `RestartCount` 0 for dashboard, spark and gold; afterwards the probe shows S1 `OK`, `fact_orders` v8 `last_write_ts` = the gold run that followed |
-| Docker daemon restart | **PENDING HUMAN** (the spec says the Head of Data runs it, as in Task 6 AC6). Steps below |
+| Docker daemon restart | **PASS** (2026-12-07, run by the Head of Data) – see "Post-merge closure" |
 
 ## 8. T7-AC19 – README walkthrough (Dashboard section, verbatim)
 | Command | Output |
@@ -194,19 +194,19 @@ the release: key rotation (it means editing `.env`, which agents do not touch) a
 | T7-AC7 | **PASS** | smoke runs 1 and 2; = PG via T5-AC12 |
 | T7-AC8 | **PASS** | smoke AppTest `tiles=4 panels=6 funnel=0` |
 | T7-AC9 | **PASS** (a, b, c) | §3 |
-| T7-AC10 | **PENDING HUMAN** | Supporting evidence: headless Firefox for 31 min gave 45 refreshes every 30 s with no click, and the versions moved with every gold run (`dashboard-refresh-lines.txt`). The spec requires your own browser: steps below |
+| T7-AC10 | **PASS** (Head of Data browser, 2026-12-07; "Post-merge closure") | Earlier supporting evidence: headless Firefox for 31 min gave 45 refreshes every 30 s with no click, and the versions moved with every gold run (`dashboard-refresh-lines.txt`). The spec requires your own browser: steps below |
 | T7-AC11 | **PASS** | §4: 10 cold reads ≤ 452 ms, refresh ≤ 116 ms, server 167 MiB / one-shots ≤ 238 MiB of 512 MiB; T4-AC17/T5-AC21 PASS; `mem_limit` kept at 512m |
 | T7-AC12 | **PASS** | smoke `logs=0 git_files=0`, `@example.com=0`, surnames 0; evidence files 0 key patterns |
-| T7-AC13 | **PASS locally, CI PENDING** | `make dashboard-test` 59 OK (`make unit-test` 0/0/0/0 in Build integration, no code change since); the CI run comes with the PR |
+| T7-AC13 | **PASS** (CI on PR #7: check, unit-python, unit-spark pass) | `make dashboard-test` 59 OK (`make unit-test` 0/0/0/0 in Build integration, no code change since); the CI run comes with the PR |
 | T7-AC14 | **PASS** | §5 E0 empty, fingerprint diff empty |
 | T7-AC15 | **PASS** | §2 47/47 twice incl. T4-AC8 |
 | T7-AC16 | **PASS** | §2 9 `T7-` lines, section ≈ 16–20 s |
-| T7-AC17 | **PASS (agent part)**, daemon restart **PENDING HUMAN** | §7 |
+| T7-AC17 | **PASS** | §7 + "Post-merge closure" |
 | T7-AC18 | PASS (review + integration) | not re-run (the agent does not touch `.env`) |
 | T7-AC19 | **PASS** | §8 |
-| T7-AC20 | **PENDING HUMAN** | steps below |
+| T7-AC20 | **PASS** – Head of Data: "akceptuję dashboard" (2026-12-07) | steps below |
 
-## Manual steps for the Head of Data (PENDING HUMAN)
+## Manual steps for the Head of Data (done 2026-12-07, see "Post-merge closure")
 Run them on the running stack, in this order, and send the noted values back to the orchestrator for this report.
 
 **T7-AC10 – auto-refresh in a real browser (≈ 5 min)**
@@ -252,8 +252,7 @@ Two more lines in `docker-compose.yml` are over 150 characters (L270: 151, L599:
 lines, left as they are.
 
 ## Not proven
-- T7-AC10 / AC20 / the AC17 daemon restart: see PENDING HUMAN above.
-- CI on the Task 7 PR (T7-AC13 CI part): no PR exists yet.
+- Nothing open: T7-AC10 / AC20 / the AC17 daemon restart and CI were closed after the merge (see "Post-merge closure").
 - A MinIO **outage** longer than one refresh. The restart lasted ≈ 2 s, so no refresh landed in it. The failure path
   was exercised with a wrong key (one-shot probe) instead. A longer MinIO stop is not in the Task 6 failure matrix
   and was not run, to avoid side effects on Spark.
@@ -279,3 +278,20 @@ lines, left as they are.
 ## Rollback
 Check out `main` (Task 6 release) and `docker compose up -d --build --remove-orphans`. The two appended `.env` lines are
 then ignored. The read-only MinIO user and policy stay (harmless); remove them per README "Upgrading". No data migration.
+
+## Post-merge closure (2026-12-07, orchestrator, PR #7 merged at 06:38:52Z as 7090302)
+- **T7-AC13 CI:** PR #7 checks `check` pass (6 s), `unit-python` pass (53 s, includes the dashboard suite), `unit-spark` pass (2 m 57 s).
+- **T7-AC17 Docker daemon restart:** the Head of Data ran `sudo systemctl restart docker` at 11:54:48Z. journald: stop
+  11:54:51Z → stopped 11:55:23Z (32 s), `Loading containers: done` 11:55:25Z, started 11:55:26Z. With no command typed,
+  `dashboard` started 11:55:24Z and was `(healthy)` by 11:56:23Z (≤ 1 min, limit 2 min), `/_stcore/health` → `ok`,
+  `RestartCount` 0 before and after; all 11 services `(healthy)`. `make status` at 12:00:45Z: `status=OK not_ok=`, rc 0.
+- **T7-AC10 auto-refresh (Head of Data browser, tab in the foreground, no click):** the first attempt right after the
+  daemon restart left only 2 refresh lines (11:57:05Z, 11:57:50Z), so it was repeated. Repeat: the page was reloaded,
+  then `make gold` (gold run `status=ok` at 12:04:41Z, `fact_orders` version 25). `dashboard refresh` lines:
+  12:01:20 (fact_orders 24, `reloaded=fact_orders,agg_daily_sales` after the scheduled gold run), 12:01:50, 12:02:20,
+  12:02:50, 12:03:20, 12:04:16, 12:04:46 (fact_orders **25**, `reloaded=fact_orders,dim_product,dim_customer,dim_date,
+  agg_daily_sales,…`). The new version reached the page 5 s after the gold run ended (limit 35 s). One gap of 56 s
+  (12:03:20 → 12:04:16) instead of 30 s while `make gold` stopped the gold service; not investigated further (likely
+  browser timer throttling), recorded as backlog. Head of Data confirmed the version rose without a click.
+- **T7-AC20 UAT:** accepted by the Head of Data ("akceptuję dashboard").
+

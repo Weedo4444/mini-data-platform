@@ -790,3 +790,7 @@ Format:
 ### 2026-12-07 – orchestrator – Task 7 open question R3 closed (trivial doc fix)
 - What: docs/handovers/task-7-release.md R3: the 2026-11-30 DELIVERED→CANCELLED UPDATE of seed order 1002 (cause of the Build-time T4-AC8 FAIL) was made by hand by the Head of Data for a presentation. The question is closed; the evidence in the build-integration and review reports stays as the historical record.
 - What went wrong: nothing.
+
+### 2026-12-07 – orchestrator – Task 7 post-merge AC closure (trivial doc fix)
+- What: recorded in docs/handovers/task-7-release.md ("Post-merge closure") and the README status line: T7-AC13 CI pass on PR #7, T7-AC17 Docker daemon restart PASS (dashboard healthy ≤ 1 min, `make status` rc 0), T7-AC10 PASS (Head of Data browser, new fact_orders version on the page 5 s after `make gold`), T7-AC20 UAT accepted by the Head of Data.
+- What went wrong: `! sudo systemctl restart docker` failed (no TTY for the sudo password); the Head of Data ran it in their own terminal. The first AC10 attempt was not corroborated by the refresh log (2 lines only), so it was repeated with the tab in the foreground. One 56 s refresh gap during `make gold` is recorded as backlog.
